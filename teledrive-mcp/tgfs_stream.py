@@ -39,6 +39,8 @@ def map_span_to_parts(
     enc_start: int, enc_len: int, msg_ids: list[int], part_sizes: list[int]
 ) -> list[tuple[int, int, int]]:
     """Map an encrypted global byte span [enc_start, enc_start+enc_len) onto (msg_id, local_offset, length)."""
+    if enc_start < 0 or enc_len < 0:
+        raise ValueError(f"Invalid negative span: enc_start={enc_start}, enc_len={enc_len}")
     if len(msg_ids) == 1:
         return [(int(msg_ids[0]), enc_start, enc_len)]
     if len(part_sizes) != len(msg_ids):
@@ -99,6 +101,12 @@ class BoundedLRUBlockCache:
         self._prefetch_tasks: dict[str, set[asyncio.Task]] = {}
         self._last_chunk: dict[str, int] = {}
 
+    def invalidate(self, file_key: str) -> None:
+        self._cancel_prefetch(file_key)
+        self._last_chunk.pop(file_key, None)
+        for k in [k for k in self._cache if k[0] == file_key]:
+            self._current_bytes -= len(self._cache.pop(k))
+
     def _put(self, key: tuple[str, int], data: bytes) -> None:
         if key in self._cache:
             self._current_bytes -= len(self._cache.pop(key))
@@ -124,9 +132,12 @@ class BoundedLRUBlockCache:
                     self._put(key, data)
                     if not fut.done():
                         fut.set_result(data)
-                except Exception as exc:
+                except BaseException as exc:
                     if not fut.done():
-                        fut.set_exception(exc)
+                        if isinstance(exc, asyncio.CancelledError):
+                            fut.cancel()
+                        else:
+                            fut.set_exception(exc)
                     raise
                 finally:
                     self._in_flight.pop(key, None)
@@ -226,6 +237,8 @@ class RangeStreamIO(io.RawIOBase):
         return self._pos
 
     def read(self, size: int = -1) -> bytes:
+        if self.closed:
+            raise ValueError("I/O operation on closed stream")
         if self._pos >= self._size or size == 0:
             return b""
         end = (self._size - 1) if (size is None or size < 0) else min(self._size - 1, self._pos + size - 1)
@@ -233,7 +246,7 @@ class RangeStreamIO(io.RawIOBase):
             self._cache.read_range(self._file_key, self._pos, end, self._size),
             self._loop,
         )
-        data = fut.result()
+        data = fut.result(timeout=60.0)
         self._pos += len(data)
         return data
 
@@ -259,12 +272,16 @@ def parse_http_range(header_val: str | None, total_size: int) -> tuple[int, int,
         raise ValueError("Invalid range spec")
     left, right = spec.split("-", 1)
     if left == "":
+        if not right.isdigit():
+            raise ValueError("Invalid suffix range")
         suffix = int(right)
         if suffix <= 0:
             raise ValueError("Invalid suffix range")
         start = max(0, total_size - suffix)
         end = total_size - 1
     else:
+        if not left.isdigit() or (right != "" and not right.isdigit()):
+            raise ValueError("Invalid range digits")
         start = int(left)
         end = int(right) if right != "" else total_size - 1
         if start < 0 or start >= total_size or end < start:
@@ -309,10 +326,13 @@ class StreamingHTTPServer:
         from urllib.parse import quote
         return f"http://{self.host}:{self.port}/stream{quote(remote_path)}?token={self.token}"
 
-    async def _send_error(self, writer: asyncio.StreamWriter, code: int, msg: str, extra_headers: str = "") -> None:
-        body = msg.encode("utf-8")
+    async def _send_error(
+        self, writer: asyncio.StreamWriter, code: int, reason: str, body_text: str | None = None, extra_headers: str = ""
+    ) -> None:
+        safe_reason = reason.replace("\r", " ").replace("\n", " ")
+        body = (body_text if body_text is not None else safe_reason).encode("utf-8", errors="replace")
         hdr = (
-            f"HTTP/1.1 {code} {msg}\r\n"
+            f"HTTP/1.1 {code} {safe_reason}\r\n"
             f"Content-Type: text/plain; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"{extra_headers}"
@@ -357,20 +377,20 @@ class StreamingHTTPServer:
                 return
             remote_path = "/" + unquote(parsed.path[len("/stream/"):]).lstrip("/")
             meta = self.resolver(remote_path)
+            if meta.get("kind") not in (None, "file"):
+                await self._send_error(writer, 404, "Not Found")
+                return
             total_size = int(meta["size"])
 
             try:
                 start, end, is_partial = parse_http_range(headers.get("range"), total_size)
             except ValueError:
                 await self._send_error(
-                    writer, 416, "Range Not Satisfiable", f"Content-Range: bytes */{total_size}\r\n"
+                    writer, 416, "Range Not Satisfiable", extra_headers=f"Content-Range: bytes */{total_size}\r\n"
                 )
                 return
 
-            clean_name = remote_path
-            for suffix in (".enc", ".zst"):
-                if clean_name.endswith(suffix):
-                    clean_name = clean_name[: -len(suffix)]
+            clean_name = remote_path[:-4] if remote_path.endswith(".enc") else remote_path
             ctype = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
             content_len = 0 if total_size == 0 else (end - start + 1)
 
@@ -409,7 +429,7 @@ class StreamingHTTPServer:
                 pass
         except Exception as exc:
             try:
-                await self._send_error(writer, 500, f"Internal Server Error: {exc}")
+                await self._send_error(writer, 500, "Internal Server Error", body_text=f"Internal Server Error: {exc}")
             except Exception:
                 pass
         finally:
@@ -434,14 +454,28 @@ def zip_list_from_stream(stream_io: RangeStreamIO) -> list[dict]:
         ]
 
 
-def zip_extract_from_stream(stream_io: RangeStreamIO, inner_path: str, dest_path: Path) -> dict:
+MAX_STREAM_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety cap against zip bombs
+
+
+def zip_extract_from_stream(
+    stream_io: RangeStreamIO, inner_path: str, dest_path: Path, max_bytes: int = MAX_STREAM_EXTRACT_BYTES
+) -> dict:
     """Extract a single file from a seekable .zip stream without downloading the whole archive."""
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(stream_io, "r") as zf:
-        with zf.open(inner_path, "r") as src, dest_path.open("wb") as dst:
+        info = zf.getinfo(inner_path)
+        if info.is_dir():
+            raise ValueError(f"Cannot extract directory entry as file: {inner_path}")
+        if info.file_size > max_bytes:
+            raise ValueError(f"Entry {inner_path} exceeds max_bytes cap ({info.file_size} > {max_bytes})")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        written = 0
+        with zf.open(info, "r") as src, dest_path.open("wb") as dst:
             while True:
                 buf = src.read(256 * 1024)
                 if not buf:
                     break
+                written += len(buf)
+                if written > max_bytes:
+                    raise ValueError(f"Decompressed stream exceeded max_bytes cap ({max_bytes})")
                 dst.write(buf)
-    return {"inner_path": inner_path, "dest_path": str(dest_path), "bytes": dest_path.stat().st_size}
+    return {"inner_path": inner_path, "dest_path": str(dest_path), "bytes": written}

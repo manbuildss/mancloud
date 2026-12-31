@@ -7,8 +7,8 @@ Zero-DB, Android ARM64-native Telegram-backed cloud workspace and MCP server (`s
 - **Zero-DB Remote Storage:** No external PostgreSQL or database server required. File metadata is indexed locally in SQLite (`$TGFS_DATA_DIR/tgfs.db`) and backed by a private Telegram channel via Telethon (`ghostdrive.session`).
 - **Android ARM64 Native:** Runs directly in the AGY/Termux Python environment with `OPENSSL_MODULES` configured via the `teledrive-mcp` launcher (`$PREFIX/bin/teledrive-mcp`) and native `zstd` / `tar` binaries.
 - **Compression & Streaming Encryption (`TGFS2`):** Compresses files (`.zst`) and directories (`.tar.zst`) with `zstd`, then encrypts in 4 MiB streaming AES-256-GCM chunks (`TGFS2` header, `O(1)` RAM, with legacy v1 read fallback) using the 256-bit key in `.vault_key`.
-- **Multi-Part Splitting (`>1.8 GiB`):** Files larger than `1.8 GiB` (`PART_MAX_BYTES`) are automatically split into parts on upload and reassembled atomically on download (`msg_ids`).
-- **`.tgstub` Pointers:** `tg_offload` replaces local files or directories with a compact `<name>.tgstub` JSON pointer (`version`, `remote_path`, `msg_id`, `msg_ids`, `original_name`, `is_dir`, `encrypted`, `sha256`, `packed_size`, `created_at`) to reclaim local storage. `tg_hydrate` downloads, decrypts, verifies SHA-256, and safely extracts the original file or directory.
+- **Multi-Part Splitting (`~1.76 GiB`):** Files larger than `450 * FRAME_SIZE` (`~1.76 GiB`, `1.89 GB`) are automatically split on exact `TGFS2` frame boundaries (`msg_ids`, `part_sizes`) and reassembled atomically on download.
+- **`.tgstub` Pointers:** `tg_offload` replaces local files or directories with a compact `<name>.tgstub` JSON pointer (`version`, `remote_path`, `msg_id`, `msg_ids`, `part_sizes`, `original_name`, `is_dir`, `archive_format`, `encrypted`, `sha256`, `packed_size`, `created_at`) to reclaim local storage. `tg_hydrate` downloads, decrypts, verifies SHA-256, and safely extracts the original file or directory.
 - **Index Sync (`tg_sync_index`):** Compresses, encrypts, uploads, and pins `tgfs.db` to the Telegram channel (`sync-push` / `sync-pull`) for backup or multi-device recovery.
 
 ---

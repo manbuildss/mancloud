@@ -404,6 +404,7 @@ async def tg_write(local_path: str, remote_path: str) -> dict:
                 (norm, msg_ids[0], json.dumps(msg_ids), json.dumps(part_sizes), size, sha, now),
             )
             conn.commit()
+        _invalidate_stream_cache(norm)
         return {"remote_path": norm, "msg_id": msg_ids[0], "msg_ids": msg_ids, "part_sizes": part_sizes, "size": size, "sha256": sha}
     finally:
         await client.disconnect()
@@ -435,6 +436,7 @@ async def tg_rm(remote_path: str) -> dict:
         with closing(init_db()) as conn:
             conn.execute("DELETE FROM files WHERE remote_path = ?", (meta["remote_path"],))
             conn.commit()
+        _invalidate_stream_cache(meta["remote_path"])
         return {"deleted": meta["remote_path"], "msg_id": meta["msg_id"], "msg_ids": msg_ids}
     finally:
         await client.disconnect()
@@ -470,9 +472,13 @@ async def tg_offload(
         if fmt == "zip":
             with _zipfile.ZipFile(packed, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
                 if is_dir:
+                    zf.writestr(f"{base}/", b"")
                     for item in sorted(src.rglob("*")):
-                        if item.is_file():
-                            zf.write(item, arcname=str(Path(base) / item.relative_to(src)))
+                        rel = str(Path(base) / item.relative_to(src))
+                        if item.is_dir():
+                            zf.writestr(f"{rel}/", b"")
+                        elif item.is_file():
+                            zf.write(item, arcname=rel)
                 else:
                     zf.write(src, arcname=base)
         elif is_dir:
@@ -503,6 +509,7 @@ async def tg_offload(
                 (remote_path, msg_ids[0], json.dumps(msg_ids), json.dumps(part_sizes), plain_size, plain_sha, 1 if encrypt else 0, now),
             )
             conn.commit()
+        _invalidate_stream_cache(remote_path)
 
         stub = {
             "version": 2 if len(msg_ids) > 1 else 1,
@@ -562,7 +569,7 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
 
         archive_path = dl_path
         if stub.get("encrypted"):
-            archive_path = tmp_dir / "decrypted.zst"
+            archive_path = tmp_dir / "decrypted.bin"
             decrypt_file(dl_path, archive_path)
 
         actual_sha = sha256_file(archive_path)
@@ -572,12 +579,13 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         zstd_bin = _zstd_bin()
         if stub.get("archive_format") == "zip":
             import zipfile as _zipfile
+            dest_resolved = dest_base.resolve()
             with _zipfile.ZipFile(archive_path, "r") as zf:
                 for member in zf.infolist():
-                    target = (dest_base / member.filename).resolve()
-                    if not str(target).startswith(str(dest_base.resolve())):
+                    target = (dest_resolved / member.filename).resolve()
+                    if target != dest_resolved and not target.is_relative_to(dest_resolved):
                         raise ValueError(f"Unsafe zip member path: {member.filename}")
-                zf.extractall(dest_base)
+                zf.extractall(dest_resolved)
         elif stub.get("is_dir"):
             raw_tar = tmp_dir / "restored.tar"
             subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(raw_tar)], check=True)
@@ -684,6 +692,11 @@ async def tg_sync_index(direction: str = "push") -> dict:
     }
 
 
+def _invalidate_stream_cache(remote_path: str) -> None:
+    if _STREAM_RUNTIME is not None:
+        _STREAM_RUNTIME.cache.invalidate(remote_path)
+
+
 class StreamingRuntime:
     """Manages one persistent Telethon client, 64 MiB LRU cache, and 127.0.0.1:8091 Range server."""
 
@@ -696,6 +709,7 @@ class StreamingRuntime:
         self.cache = BoundedLRUBlockCache(self._fetch_chunk)
         self.server: StreamingHTTPServer | None = None
         self._lock = asyncio.Lock()
+        self._msg_lock = asyncio.Lock()
 
     async def ensure_connected(self) -> tuple[TelegramClient, object]:
         async with self._lock:
@@ -706,33 +720,55 @@ class StreamingRuntime:
 
     async def ensure_server(self) -> StreamingHTTPServer:
         await self.ensure_connected()
-        if self.server is None:
-            self.server = StreamingHTTPServer(self.cache, db_stat, host=self.host, port=self.port)
-            await self.server.start()
-        return self.server
+        async with self._lock:
+            if self.server is None:
+                self.server = StreamingHTTPServer(self.cache, db_stat, host=self.host, port=self.port)
+                await self.server.start()
+            return self.server
 
-    async def _get_message(self, msg_id: int):
-        if msg_id in self._msg_cache:
-            return self._msg_cache[msg_id]
-        client, entity = await self.ensure_connected()
-        msg = await with_flood_retry(client.get_messages, entity, ids=int(msg_id))
-        if not msg or not msg.media:
-            raise FileNotFoundError(f"Telegram message {msg_id} missing")
-        self._msg_cache[msg_id] = msg
-        return msg
+    async def _get_message(self, msg_id: int, force_refresh: bool = False):
+        async with self._msg_lock:
+            if not force_refresh and msg_id in self._msg_cache:
+                return self._msg_cache[msg_id]
+            client, entity = await self.ensure_connected()
+            msg = await with_flood_retry(client.get_messages, entity, ids=int(msg_id))
+            if not msg or not msg.media:
+                raise FileNotFoundError(f"Telegram message {msg_id} missing")
+            self._msg_cache[msg_id] = msg
+            return msg
 
     async def _read_raw_span(self, msg_id: int, offset: int, length: int) -> bytes:
+        from telethon.errors import FileReferenceExpiredError
+
         client, _ = await self.ensure_connected()
-        msg = await self._get_message(msg_id)
         aligned_off = offset & ~4095
         skip = offset - aligned_off
         need = skip + length
-        buf = bytearray()
-        async for chunk in client.iter_download(msg.media, offset=aligned_off, limit=need, chunk_size=1024 * 1024):
-            buf.extend(chunk)
-            if len(buf) >= need:
-                break
-        return bytes(buf[skip : skip + length])
+        max_chunks = max(1, (need + (1024 * 1024) - 1) // (1024 * 1024)) + 1
+
+        for attempt in range(MAX_FLOOD_RETRIES + 1):
+            msg = await self._get_message(msg_id, force_refresh=(attempt > 0))
+            buf = bytearray()
+            try:
+                async for chunk in client.iter_download(
+                    msg.media, offset=aligned_off, limit=max_chunks, chunk_size=1024 * 1024
+                ):
+                    buf.extend(chunk)
+                    if len(buf) >= need:
+                        break
+                if len(buf) < need:
+                    raise EOFError(f"Short read from Telegram msg {msg_id}: got {len(buf)} < {need}")
+                return bytes(buf[skip : skip + length])
+            except FileReferenceExpiredError:
+                if attempt >= MAX_FLOOD_RETRIES:
+                    raise
+                self._msg_cache.pop(msg_id, None)
+            except FloodWaitError as exc:
+                if attempt >= MAX_FLOOD_RETRIES:
+                    raise RuntimeError(f"Telegram FloodWaitError exceeded retries (wait={exc.seconds}s)") from exc
+                wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
+                await asyncio.sleep(wait_sec)
+        raise RuntimeError(f"Failed to read Telegram msg {msg_id}")
 
     async def _fetch_chunk(self, remote_path: str, chunk_idx: int) -> bytes:
         meta = db_stat(remote_path)
@@ -743,12 +779,23 @@ class StreamingRuntime:
         raw_ps = meta.get("part_sizes")
         part_sizes = json.loads(raw_ps) if isinstance(raw_ps, str) and raw_ps.strip() else []
         if not part_sizes and len(msg_ids) > 1:
-            part_sizes = [int(getattr((await self._get_message(mid)).file, "size", 0)) for mid in msg_ids]
+            resolved_sizes: list[int] = []
+            for mid in msg_ids:
+                m = await self._get_message(mid)
+                fsize = getattr(getattr(m, "file", None), "size", None) or 0
+                if fsize <= 0:
+                    raise ValueError(f"Missing file size for Telegram part msg {mid}")
+                resolved_sizes.append(int(fsize))
+            part_sizes = resolved_sizes
             with closing(init_db()) as conn:
                 conn.execute("UPDATE files SET part_sizes = ? WHERE remote_path = ?", (json.dumps(part_sizes), remote_path))
                 conn.commit()
         elif not part_sizes:
-            part_sizes = [plain_size + 64]
+            if meta.get("encrypted"):
+                num_chunks = max(1, (plain_size + CHUNK_SIZE - 1) // CHUNK_SIZE)
+                part_sizes = [len(MAGIC_V2) + plain_size + num_chunks * 32]
+            else:
+                part_sizes = [plain_size]
 
         if meta.get("encrypted"):
             enc_start, enc_len, _ = tgfs2_frame_span(chunk_idx, plain_size)
@@ -964,17 +1011,37 @@ def main():
         if not rest:
             print("Usage: teledrive-mcp stream-url <remote_path>", file=sys.stderr)
             sys.exit(1)
-        print(json.dumps(asyncio.run(tg_stream_url(rest[0])), indent=2))
+        async def _serve_one():
+            try:
+                info = await tg_stream_url(rest[0])
+                print(json.dumps(info, indent=2), flush=True)
+                await asyncio.Event().wait()
+            finally:
+                if _STREAM_RUNTIME is not None:
+                    await _STREAM_RUNTIME.close()
+        asyncio.run(_serve_one())
     elif cmd == "stream-list":
         if not rest:
             print("Usage: teledrive-mcp stream-list <remote_path>", file=sys.stderr)
             sys.exit(1)
-        print(json.dumps(asyncio.run(tg_stream_list(rest[0])), indent=2))
+        async def _run_list():
+            try:
+                print(json.dumps(await tg_stream_list(rest[0]), indent=2))
+            finally:
+                if _STREAM_RUNTIME is not None:
+                    await _STREAM_RUNTIME.close()
+        asyncio.run(_run_list())
     elif cmd == "stream-extract":
         if len(rest) < 3:
             print("Usage: teledrive-mcp stream-extract <remote_path> <inner_path> <dest_path>", file=sys.stderr)
             sys.exit(1)
-        print(json.dumps(asyncio.run(tg_stream_extract(rest[0], rest[1], rest[2])), indent=2))
+        async def _run_extract():
+            try:
+                print(json.dumps(await tg_stream_extract(rest[0], rest[1], rest[2]), indent=2))
+            finally:
+                if _STREAM_RUNTIME is not None:
+                    await _STREAM_RUNTIME.close()
+        asyncio.run(_run_extract())
     else:
         print(f"Unknown command: {cmd}", file=sys.stderr)
         sys.exit(1)
