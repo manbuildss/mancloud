@@ -30,9 +30,12 @@ teledrive-mcp --mcp
 | `tg_write` | Upload a local file directly to Telegram (uncompressed). | `local_path`, `remote_path` | — |
 | `tg_mkdir` | Create a virtual folder entry in the local TGFS index. | `remote_path` | — |
 | `tg_rm` | Delete a file from the Telegram channel and TGFS index. | `remote_path` | — |
-| `tg_offload` | Compress (`zstd`), AES-256-GCM encrypt, upload to Telegram, write `.tgstub`, and remove local copy. | `local_path` | `remote_dir` (`"/vault"`), `encrypt` (`true`), `keep_local` (`false`) |
+| `tg_offload` | Compress (`zstd` or seekable `zip`), AES-256-GCM encrypt, upload to Telegram, write `.tgstub`, and remove local copy. | `local_path` | `remote_dir` (`"/vault"`), `encrypt` (`true`), `keep_local` (`false`), `archive_format` (`"zst"` \| `"zip"`) |
 | `tg_hydrate` | Restore a `.tgstub` pointer to local disk with decryption and SHA-256 verification. | `stub_path` | `target_dir` (defaults to stub's parent dir) |
 | `tg_sync_index` | Push or pull the local `tgfs.db` index to/from the Telegram channel. | — | `direction` (`"push"` \| `"pull"`, default `"push"`) |
+| `tg_stream_url` | Start the live `TGFS2` decrypting HTTP Range server (`127.0.0.1:8091`, 64 MiB LRU + 2-chunk prefetch) and return a token URL. | `remote_path` | — |
+| `tg_stream_list` | List files inside a remote `.zip` / `.zip.enc` archive via Range reads without downloading the whole archive. | `remote_path` | — |
+| `tg_stream_extract` | Extract a single file from a remote `.zip` / `.zip.enc` archive via Range reads. | `remote_path`, `inner_path`, `dest_path` | — |
 
 ---
 
@@ -47,11 +50,15 @@ teledrive-mcp <command> [args]
 | `login` | `teledrive-mcp login` | Interactive Telethon sign-in (phone, OTP, optional 2FA) and channel resolution. |
 | `ls` | `teledrive-mcp ls [prefix]` | List indexed files/folders under `prefix` (default `/`). |
 | `search` | `teledrive-mcp search <query>` | Search indexed remote paths matching `<query>`. |
-| `offload` | `teledrive-mcp offload <path> [--no-encrypt] [--keep]` | Compress, encrypt (unless `--no-encrypt`), upload to `/vault`, create `<path>.tgstub`, and delete local source (unless `--keep`). |
+| `offload` | `teledrive-mcp offload <path> [--no-encrypt] [--keep] [--zip]` | Compress (`zstd` or `--zip`), encrypt (unless `--no-encrypt`), upload to `/vault`, create `.tgstub`, and delete local source (unless `--keep`). |
 | `hydrate` | `teledrive-mcp hydrate <stub_path> [target_dir]` | Download, decrypt, verify SHA-256, and restore from a `.tgstub` file. |
 | `rm` | `teledrive-mcp rm <remote_path>` | Delete the Telegram message and remove its entry from `tgfs.db`. |
 | `sync-push` | `teledrive-mcp sync-push` | Push/back up the local `tgfs.db` index to the Telegram channel. |
 | `sync-pull` | `teledrive-mcp sync-pull` | Pull/restore the `tgfs.db` index from the Telegram channel. |
+| `serve` | `teledrive-mcp serve [port]` | Start the live `TGFS2` decrypting HTTP 206 Range server (default `127.0.0.1:8091`). |
+| `stream-url` | `teledrive-mcp stream-url <remote_path>` | Print a token-protected streaming URL for VLC/Chrome. |
+| `stream-list` | `teledrive-mcp stream-list <remote_path>` | List entries inside a remote `.zip` / `.zip.enc` archive via Range reads. |
+| `stream-extract` | `teledrive-mcp stream-extract <remote_path> <inner_path> <dest_path>` | Extract a single file from a remote `.zip` / `.zip.enc` archive. |
 
 ---
 

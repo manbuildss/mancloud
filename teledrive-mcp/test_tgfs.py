@@ -395,5 +395,129 @@ class TestMCPJsonRpcStdio(BaseTGFSTestCase):
         self.assertEqual([item["remote_path"] for item in ls_out], ["/subproc-dir"])
 
 
+class TestStreamingEngine(BaseTGFSTestCase):
+    """Tests for TGFS2 O(1) random-access decryption, LRU cache, HTTP 206 Range server, and .zip streaming."""
+
+    def test_tgfs2_random_access_chunk_decryption(self) -> None:
+        import tgfs_stream
+
+        plain = os.urandom(tgfs_stream.CHUNK_SIZE + 500_000)
+        plain_path = self.tmp_dir / "movie.bin"
+        enc_path = self.tmp_dir / "movie.bin.enc"
+        plain_path.write_bytes(plain)
+        tgfs.encrypt_file(plain_path, enc_path)
+
+        enc_bytes = enc_path.read_bytes()
+        key = tgfs.get_vault_key()
+
+        # Seek directly to chunk 1 (skipping chunk 0 completely)
+        enc_start, enc_len, plain_len = tgfs_stream.tgfs2_frame_span(1, len(plain))
+        self.assertEqual(plain_len, 500_000)
+        dec_chunk1 = tgfs_stream.decrypt_tgfs2_frame(enc_bytes[enc_start : enc_start + enc_len], 1, key)
+        self.assertEqual(dec_chunk1, plain[tgfs_stream.CHUNK_SIZE :])
+
+    def test_lru_cache_eviction_and_singleflight(self) -> None:
+        import tgfs_stream
+
+        calls = 0
+
+        async def fake_fetch(file_key: str, chunk_idx: int) -> bytes:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            return bytes([chunk_idx % 256]) * tgfs_stream.CHUNK_SIZE
+
+        async def run():
+            cache = tgfs_stream.BoundedLRUBlockCache(fake_fetch, max_bytes=2 * tgfs_stream.CHUNK_SIZE, prefetch_ahead=0)
+            try:
+                # Concurrent singleflight on chunk 0 -> only 1 fetch
+                r1, r2 = await asyncio.gather(
+                    cache.get_chunk("/a", 0, 5, prefetch=False),
+                    cache.get_chunk("/a", 0, 5, prefetch=False),
+                )
+                self.assertEqual(r1, r2)
+                self.assertEqual(calls, 1)
+
+                # Fill chunk 1 & 2 -> evicts chunk 0 due to 2-chunk cap
+                await cache.get_chunk("/a", 1, 5, prefetch=False)
+                await cache.get_chunk("/a", 2, 5, prefetch=False)
+                self.assertNotIn(("/a", 0), cache._cache)
+                self.assertLessEqual(cache._current_bytes, 2 * tgfs_stream.CHUNK_SIZE)
+            finally:
+                cache.close()
+
+        asyncio.run(run())
+
+    def test_http_range_server_and_zip_selective_extract(self) -> None:
+        import urllib.request
+        import urllib.error
+        import zipfile
+        import tgfs_stream
+
+        zip_path = self.tmp_dir / "bundle.zip"
+        enc_path = self.tmp_dir / "bundle.zip.enc"
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("docs/readme.txt", "hello streaming world")
+            zf.writestr("big/data.bin", b"XYZ" * 100_000)
+
+        plain_zip = zip_path.read_bytes()
+        tgfs.encrypt_file(zip_path, enc_path)
+        enc_bytes = enc_path.read_bytes()
+        key = tgfs.get_vault_key()
+        remote_path = "/vault/bundle.zip.enc"
+
+        async def run():
+            async def fetch_chunk(fkey: str, chunk_idx: int) -> bytes:
+                enc_start, enc_len, _ = tgfs_stream.tgfs2_frame_span(chunk_idx, len(plain_zip))
+                return tgfs_stream.decrypt_tgfs2_frame(enc_bytes[enc_start : enc_start + enc_len], chunk_idx, key)
+
+            def resolve(rpath: str) -> dict:
+                if rpath != remote_path:
+                    raise FileNotFoundError(rpath)
+                return {"remote_path": remote_path, "size": len(plain_zip)}
+
+            cache = tgfs_stream.BoundedLRUBlockCache(fetch_chunk, prefetch_ahead=1)
+            srv = tgfs_stream.StreamingHTTPServer(cache, resolve, port=0)
+            await srv.start()
+            try:
+                url = srv.stream_url(remote_path)
+
+                def _http_checks():
+                    # 1. Partial Range 206 check
+                    req = urllib.request.Request(url, headers={"Range": "bytes=0-19"})
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 206)
+                        self.assertEqual(resp.read(), plain_zip[:20])
+
+                    # 2. Bad token -> 403
+                    bad_url = url.split("?")[0] + "?token=wrong"
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_url)
+                    self.assertEqual(ctx.exception.code, 403)
+
+                    # 3. Invalid Range -> 416
+                    req416 = urllib.request.Request(url, headers={"Range": f"bytes={len(plain_zip) + 10}-"})
+                    with self.assertRaises(urllib.error.HTTPError) as ctx416:
+                        urllib.request.urlopen(req416)
+                    self.assertEqual(ctx416.exception.code, 416)
+
+                await asyncio.to_thread(_http_checks)
+
+                # 4. Selective .zip list + extract over RangeStreamIO
+                loop = asyncio.get_running_loop()
+                sio = tgfs_stream.RangeStreamIO(loop, cache, remote_path, len(plain_zip))
+                entries = await asyncio.to_thread(tgfs_stream.zip_list_from_stream, sio)
+                self.assertEqual({e["filename"] for e in entries}, {"docs/readme.txt", "big/data.bin"})
+
+                out_txt = self.tmp_dir / "extracted_readme.txt"
+                sio2 = tgfs_stream.RangeStreamIO(loop, cache, remote_path, len(plain_zip))
+                await asyncio.to_thread(tgfs_stream.zip_extract_from_stream, sio2, "docs/readme.txt", out_txt)
+                self.assertEqual(out_txt.read_text(), "hello streaming world")
+            finally:
+                await srv.stop()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
