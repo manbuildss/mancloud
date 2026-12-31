@@ -12,6 +12,7 @@ import os
 import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,13 +21,45 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from telethon import TelegramClient
-from telethon.errors import SessionPasswordNeededError
+from telethon.errors import FloodWaitError, SessionPasswordNeededError
+from telethon.tl.types import InputMessagesFilterPinned
 
 DATA_DIR = Path(os.environ.get("TGFS_DATA_DIR", Path.home() / ".gemini/teldrive-data"))
 CONF_PATH = DATA_DIR / "tgfs.json"
 DB_PATH = DATA_DIR / "tgfs.db"
 SESSION_PATH = DATA_DIR / "ghostdrive"
 VAULT_KEY_PATH = Path(os.environ.get("TGFS_VAULT_KEY", Path.home() / ".gemini/config/.vault_key"))
+
+MAGIC_V2 = b"TGFS2"
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming chunks (O(1) RAM)
+PART_MAX_BYTES = 1800 * 1024 * 1024  # 1.8 GiB Telegram split threshold
+SNAPSHOT_CAPTION = "tgfs-index-snapshot"
+MAX_FLOOD_WAIT_SECONDS = 300
+MAX_FLOOD_RETRIES = 5
+
+
+def _zstd_bin() -> str:
+    return shutil.which("zstd") or "/data/user/0/com.agy/files/usr/bin/zstd"
+
+
+async def with_flood_retry(
+    coro_fn,
+    *args,
+    max_retries: int = MAX_FLOOD_RETRIES,
+    max_wait: int = MAX_FLOOD_WAIT_SECONDS,
+    **kwargs,
+):
+    """Execute an async Telethon call with bounded sleep + retry on FloodWaitError."""
+    for attempt in range(max_retries + 1):
+        try:
+            return await coro_fn(*args, **kwargs)
+        except FloodWaitError as exc:
+            if attempt >= max_retries:
+                raise RuntimeError(
+                    f"Telegram FloodWaitError exceeded {max_retries} retries (last wait={exc.seconds}s)"
+                ) from exc
+            wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, max_wait)
+            await asyncio.sleep(wait_sec)
 
 
 def load_config() -> dict:
@@ -55,6 +88,7 @@ def init_db() -> sqlite3.Connection:
             remote_path TEXT PRIMARY KEY,
             kind TEXT NOT NULL,
             msg_id INTEGER,
+            msg_ids TEXT DEFAULT '[]',
             size INTEGER DEFAULT 0,
             sha256 TEXT DEFAULT '',
             encrypted INTEGER DEFAULT 1,
@@ -62,8 +96,25 @@ def init_db() -> sqlite3.Connection:
         )
         """
     )
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
+    if "msg_ids" not in cols:
+        conn.execute("ALTER TABLE files ADD COLUMN msg_ids TEXT DEFAULT '[]'")
     conn.commit()
     return conn
+
+
+def _parse_msg_ids(meta: dict) -> list[int]:
+    raw_ids = meta.get("msg_ids")
+    ids: list[int] = []
+    if isinstance(raw_ids, str) and raw_ids.strip():
+        parsed = json.loads(raw_ids)
+        if isinstance(parsed, list):
+            ids = [int(x) for x in parsed if x is not None]
+    elif isinstance(raw_ids, list):
+        ids = [int(x) for x in raw_ids if x is not None]
+    if not ids and meta.get("msg_id") is not None:
+        ids = [int(meta["msg_id"])]
+    return ids
 
 
 def sha256_file(path: Path) -> str:
@@ -75,18 +126,56 @@ def sha256_file(path: Path) -> str:
 
 
 def encrypt_file(in_path: Path, out_path: Path) -> None:
+    """Streaming chunked AES-256-GCM encryption (TGFS2 format, 4 MiB chunks, O(1) RAM)."""
     key = get_vault_key()
-    nonce = secrets.token_bytes(12)
     aes = AESGCM(key)
-    ct = aes.encrypt(nonce, in_path.read_bytes(), None)
-    out_path.write_bytes(nonce + ct)
+    with in_path.open("rb") as fin, out_path.open("wb") as fout:
+        fout.write(MAGIC_V2)
+        chunk_index = 0
+        while True:
+            chunk = fin.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            nonce = secrets.token_bytes(12)
+            aad = struct.pack(">Q", chunk_index)
+            ct = aes.encrypt(nonce, chunk, aad)
+            fout.write(nonce)
+            fout.write(struct.pack(">I", len(ct)))
+            fout.write(ct)
+            chunk_index += 1
 
 
 def decrypt_file(in_path: Path, out_path: Path) -> None:
+    """Streaming chunked AES-256-GCM decryption (TGFS2) with v1 single-blob fallback."""
     key = get_vault_key()
-    raw = in_path.read_bytes()
-    nonce, ct = raw[:12], raw[12:]
     aes = AESGCM(key)
+    with in_path.open("rb") as fin:
+        header = fin.read(len(MAGIC_V2))
+        if header == MAGIC_V2:
+            with out_path.open("wb") as fout:
+                chunk_index = 0
+                while True:
+                    nonce = fin.read(12)
+                    if not nonce:
+                        break
+                    if len(nonce) != 12:
+                        raise ValueError(f"Truncated chunk nonce at chunk {chunk_index}")
+                    len_bytes = fin.read(4)
+                    if len(len_bytes) != 4:
+                        raise ValueError(f"Truncated chunk length at chunk {chunk_index}")
+                    (ct_len,) = struct.unpack(">I", len_bytes)
+                    ct = fin.read(ct_len)
+                    if len(ct) != ct_len:
+                        raise ValueError(f"Truncated chunk payload at chunk {chunk_index}")
+                    aad = struct.pack(">Q", chunk_index)
+                    fout.write(aes.decrypt(nonce, ct, aad))
+                    chunk_index += 1
+            return
+
+        # Backward compatibility for v1 files (no TGFS2 header)
+        fin.seek(0)
+        raw = fin.read()
+    nonce, ct = raw[:12], raw[12:]
     out_path.write_bytes(aes.decrypt(nonce, ct, None))
 
 
@@ -103,7 +192,7 @@ async def get_client() -> tuple[TelegramClient, dict]:
 
 async def resolve_channel(client: TelegramClient, cfg: dict):
     target = cfg.get("channel_id") or cfg["channel"]
-    entity = await client.get_entity(target)
+    entity = await with_flood_retry(client.get_entity, target)
     if not cfg.get("channel_id"):
         cfg["channel_id"] = entity.id
         CONF_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
@@ -172,6 +261,69 @@ def db_mkdir(remote_path: str) -> dict:
     return {"created": norm}
 
 
+async def upload_file_parts(client: TelegramClient, entity, src: Path, remote_path: str) -> list[int]:
+    """Upload a file to Telegram, splitting into <= PART_MAX_BYTES parts if needed."""
+    file_size = src.stat().st_size
+    if file_size <= PART_MAX_BYTES:
+        msg = await with_flood_retry(
+            client.send_file, entity, str(src), caption=f"tgfs:{remote_path}", force_document=True
+        )
+        return [msg.id]
+
+    total_parts = (file_size + PART_MAX_BYTES - 1) // PART_MAX_BYTES
+    msg_ids: list[int] = []
+    with tempfile.TemporaryDirectory(prefix="tg-parts-") as tmp:
+        tmp_dir = Path(tmp)
+        with src.open("rb") as fin:
+            for part_idx in range(total_parts):
+                part_path = tmp_dir / f"{src.name}.part{part_idx + 1:03d}"
+                remaining = PART_MAX_BYTES
+                with part_path.open("wb") as fout:
+                    while remaining > 0:
+                        buf = fin.read(min(CHUNK_SIZE, remaining))
+                        if not buf:
+                            break
+                        fout.write(buf)
+                        remaining -= len(buf)
+                caption = f"tgfs:{remote_path} [part {part_idx + 1}/{total_parts}]"
+                msg = await with_flood_retry(
+                    client.send_file, entity, str(part_path), caption=caption, force_document=True
+                )
+                part_path.unlink(missing_ok=True)
+                msg_ids.append(msg.id)
+    return msg_ids
+
+
+async def download_file_parts(client: TelegramClient, entity, msg_ids: list[int], dest: Path) -> None:
+    """Download one or more Telegram message parts and assemble them into dest."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if len(msg_ids) == 1:
+        msg = await with_flood_retry(client.get_messages, entity, ids=int(msg_ids[0]))
+        if not msg or not msg.media:
+            raise FileNotFoundError(f"Telegram message {msg_ids[0]} missing")
+        await with_flood_retry(client.download_media, msg, file=str(dest))
+        return
+
+    with tempfile.TemporaryDirectory(prefix="tg-dlparts-") as tmp:
+        tmp_dir = Path(tmp)
+        with dest.open("wb") as fout:
+            for idx, mid in enumerate(msg_ids):
+                msg = await with_flood_retry(client.get_messages, entity, ids=int(mid))
+                if not msg or not msg.media:
+                    raise FileNotFoundError(
+                        f"Telegram message {mid} (part {idx + 1}/{len(msg_ids)}) missing"
+                    )
+                part_path = tmp_dir / f"part_{idx + 1:03d}"
+                await with_flood_retry(client.download_media, msg, file=str(part_path))
+                with part_path.open("rb") as fpart:
+                    while True:
+                        buf = fpart.read(CHUNK_SIZE)
+                        if not buf:
+                            break
+                        fout.write(buf)
+                part_path.unlink(missing_ok=True)
+
+
 async def tg_write(local_path: str, remote_path: str) -> dict:
     src = Path(local_path).resolve()
     if not src.is_file():
@@ -180,34 +332,31 @@ async def tg_write(local_path: str, remote_path: str) -> dict:
     client, cfg = await get_client()
     try:
         entity = await resolve_channel(client, cfg)
-        msg = await client.send_file(entity, str(src), caption=f"tgfs:{norm}", force_document=True)
+        msg_ids = await upload_file_parts(client, entity, src, norm)
         sha = sha256_file(src)
         size = src.stat().st_size
         now = datetime.now(timezone.utc).isoformat()
         conn = init_db()
         conn.execute(
-            "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, 0, ?)",
-            (norm, msg.id, size, sha, now),
+            "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, 0, ?)",
+            (norm, msg_ids[0], json.dumps(msg_ids), size, sha, now),
         )
         conn.commit()
-        return {"remote_path": norm, "msg_id": msg.id, "size": size, "sha256": sha}
+        return {"remote_path": norm, "msg_id": msg_ids[0], "msg_ids": msg_ids, "size": size, "sha256": sha}
     finally:
         await client.disconnect()
 
 
 async def tg_read(remote_path: str, dest_path: str) -> dict:
     meta = db_stat(remote_path)
-    if meta["kind"] != "file" or not meta["msg_id"]:
+    msg_ids = _parse_msg_ids(meta)
+    if meta["kind"] != "file" or not msg_ids:
         raise ValueError(f"Not a downloadable file: {remote_path}")
     client, cfg = await get_client()
     try:
         entity = await resolve_channel(client, cfg)
-        msg = await client.get_messages(entity, ids=int(meta["msg_id"]))
-        if not msg or not msg.media:
-            raise FileNotFoundError(f"Telegram message {meta['msg_id']} missing")
         out = Path(dest_path).resolve()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        await client.download_media(msg, file=str(out))
+        await download_file_parts(client, entity, msg_ids, out)
         return {"remote_path": meta["remote_path"], "dest_path": str(out), "bytes": out.stat().st_size}
     finally:
         await client.disconnect()
@@ -215,15 +364,16 @@ async def tg_read(remote_path: str, dest_path: str) -> dict:
 
 async def tg_rm(remote_path: str) -> dict:
     meta = db_stat(remote_path)
+    msg_ids = _parse_msg_ids(meta)
     client, cfg = await get_client()
     try:
-        if meta["msg_id"]:
+        if msg_ids:
             entity = await resolve_channel(client, cfg)
-            await client.delete_messages(entity, [int(meta["msg_id"])])
+            await with_flood_retry(client.delete_messages, entity, msg_ids)
         conn = init_db()
         conn.execute("DELETE FROM files WHERE remote_path = ?", (meta["remote_path"],))
         conn.commit()
-        return {"deleted": meta["remote_path"], "msg_id": meta["msg_id"]}
+        return {"deleted": meta["remote_path"], "msg_id": meta["msg_id"], "msg_ids": msg_ids}
     finally:
         await client.disconnect()
 
@@ -242,7 +392,7 @@ async def tg_offload(local_path: str, remote_dir: str = "/vault", encrypt: bool 
     with tempfile.TemporaryDirectory(prefix="tg-offload-") as tmp:
         tmp_dir = Path(tmp)
         packed = tmp_dir / f"{base}.{ext}"
-        zstd_bin = shutil.which("zstd") or "/data/user/0/com.agy/files/usr/bin/zstd"
+        zstd_bin = _zstd_bin()
         if is_dir:
             raw_tar = tmp_dir / f"{base}.tar"
             subprocess.run(["tar", "-cf", str(raw_tar), "-C", str(src.parent), base], check=True)
@@ -260,22 +410,23 @@ async def tg_offload(local_path: str, remote_dir: str = "/vault", encrypt: bool 
         client, cfg = await get_client()
         try:
             entity = await resolve_channel(client, cfg)
-            msg = await client.send_file(entity, str(upload_src), caption=f"tgfs:{remote_path}", force_document=True)
+            msg_ids = await upload_file_parts(client, entity, upload_src, remote_path)
         finally:
             await client.disconnect()
 
         now = datetime.now(timezone.utc).isoformat()
         conn = init_db()
         conn.execute(
-            "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?)",
-            (remote_path, msg.id, plain_size, plain_sha, 1 if encrypt else 0, now),
+            "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?)",
+            (remote_path, msg_ids[0], json.dumps(msg_ids), plain_size, plain_sha, 1 if encrypt else 0, now),
         )
         conn.commit()
 
         stub = {
-            "version": 1,
+            "version": 2 if len(msg_ids) > 1 else 1,
             "remote_path": remote_path,
-            "msg_id": msg.id,
+            "msg_id": msg_ids[0],
+            "msg_ids": msg_ids,
             "original_name": base,
             "is_dir": is_dir,
             "encrypted": encrypt,
@@ -300,6 +451,9 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
     if not stub_file.is_file():
         raise FileNotFoundError(f"Stub not found: {stub_file}")
     stub = json.loads(stub_file.read_text())
+    msg_ids = _parse_msg_ids(stub)
+    if not msg_ids:
+        raise ValueError(f"Stub has no Telegram message IDs: {stub_file}")
     dest_base = Path(target_dir).resolve() if target_dir else stub_file.parent
     dest_base.mkdir(parents=True, exist_ok=True)
 
@@ -310,10 +464,7 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         client, cfg = await get_client()
         try:
             entity = await resolve_channel(client, cfg)
-            msg = await client.get_messages(entity, ids=int(stub["msg_id"]))
-            if not msg or not msg.media:
-                raise FileNotFoundError(f"Telegram message {stub['msg_id']} missing")
-            await client.download_media(msg, file=str(dl_path))
+            await download_file_parts(client, entity, msg_ids, dl_path)
         finally:
             await client.disconnect()
 
@@ -326,7 +477,7 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         if actual_sha != stub["sha256"]:
             raise ValueError(f"SHA-256 mismatch! Expected {stub['sha256']}, got {actual_sha}")
 
-        zstd_bin = shutil.which("zstd") or "/data/user/0/com.agy/files/usr/bin/zstd"
+        zstd_bin = _zstd_bin()
         if stub.get("is_dir"):
             raw_tar = tmp_dir / "restored.tar"
             subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(raw_tar)], check=True)
@@ -336,6 +487,100 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
             subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(out_file)], check=True)
 
         return {"restored_to": str(dest_base / stub["original_name"]), "sha256_verified": True}
+
+
+async def tg_sync_index(direction: str = "push") -> dict:
+    """Push (compress, encrypt, upload & pin) or pull (restore from pinned snapshot) tgfs.db."""
+    mode = direction.strip().lower()
+    if mode not in ("push", "pull"):
+        raise ValueError(f"Invalid sync direction: {direction!r}. Expected 'push' or 'pull'.")
+
+    zstd_bin = _zstd_bin()
+    if mode == "push":
+        init_db().close()
+        with tempfile.TemporaryDirectory(prefix="tg-sync-") as tmp:
+            tmp_dir = Path(tmp)
+            db_copy = tmp_dir / "tgfs.db"
+            src_conn = sqlite3.connect(DB_PATH)
+            dst_conn = sqlite3.connect(db_copy)
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+                src_conn.close()
+
+            zst_path = tmp_dir / "tgfs.db.zst"
+            enc_path = tmp_dir / "tgfs.db.zst.enc"
+            subprocess.run([zstd_bin, "-q", "-f", str(db_copy), "-o", str(zst_path)], check=True)
+            encrypt_file(zst_path, enc_path)
+            sha = sha256_file(zst_path)
+            enc_size = enc_path.stat().st_size
+
+            client, cfg = await get_client()
+            try:
+                entity = await resolve_channel(client, cfg)
+                msg = await with_flood_retry(
+                    client.send_file, entity, str(enc_path), caption=SNAPSHOT_CAPTION, force_document=True
+                )
+                await with_flood_retry(client.pin_message, entity, msg.id, notify=False)
+            finally:
+                await client.disconnect()
+
+            return {
+                "direction": "push",
+                "msg_id": msg.id,
+                "pinned": True,
+                "size": enc_size,
+                "sha256": sha,
+            }
+
+    # mode == "pull"
+    client, cfg = await get_client()
+    try:
+        entity = await resolve_channel(client, cfg)
+        pinned = await with_flood_retry(
+            client.get_messages, entity, filter=InputMessagesFilterPinned(), limit=20
+        )
+        snap_msg = next(
+            (m for m in (pinned or []) if (getattr(m, "message", "") or "").strip() == SNAPSHOT_CAPTION and m.media),
+            None,
+        )
+        if snap_msg is None:
+            raise FileNotFoundError(f"No pinned {SNAPSHOT_CAPTION} found in channel")
+
+        with tempfile.TemporaryDirectory(prefix="tg-sync-") as tmp:
+            tmp_dir = Path(tmp)
+            enc_path = tmp_dir / "tgfs.db.zst.enc"
+            zst_path = tmp_dir / "tgfs.db.zst"
+            db_restored = tmp_dir / "tgfs.db"
+            await with_flood_retry(client.download_media, snap_msg, file=str(enc_path))
+            decrypt_file(enc_path, zst_path)
+            subprocess.run([zstd_bin, "-d", "-q", "-f", str(zst_path), "-o", str(db_restored)], check=True)
+
+            check_conn = sqlite3.connect(db_restored)
+            try:
+                check_conn.execute("SELECT count(*) FROM files").fetchone()
+            finally:
+                check_conn.close()
+
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            tmp_target = DB_PATH.with_suffix(".db.tmp")
+            shutil.copy2(db_restored, tmp_target)
+            os.replace(tmp_target, DB_PATH)
+    finally:
+        await client.disconnect()
+
+    conn = init_db()
+    try:
+        files_count = conn.execute("SELECT count(*) FROM files").fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "direction": "pull",
+        "msg_id": snap_msg.id,
+        "restored_to": str(DB_PATH),
+        "files_count": files_count,
+    }
 
 
 TOOLS = [
@@ -348,6 +593,7 @@ TOOLS = [
     {"name": "tg_rm", "description": "Delete a file from Telegram and TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_offload", "description": "Compress (zstd), AES-256-GCM encrypt, upload to Telegram, replace local file/folder with .tgstub pointer, and free phone storage.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_dir": {"type": "string", "default": "/vault"}, "encrypt": {"type": "boolean", "default": True}, "keep_local": {"type": "boolean", "default": False}}, "required": ["local_path"]}},
     {"name": "tg_hydrate", "description": "Restore a .tgstub pointer back to local disk with SHA-256 verification and AES-256-GCM decryption.", "inputSchema": {"type": "object", "properties": {"stub_path": {"type": "string"}, "target_dir": {"type": "string"}}, "required": ["stub_path"]}},
+    {"name": "tg_sync_index", "description": "Push (compress, encrypt, upload & pin) or pull (restore from latest pinned snapshot) the local tgfs.db index.", "inputSchema": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["push", "pull"], "default": "push"}}}},
 ]
 
 
@@ -365,7 +611,7 @@ async def run_mcp():
         params = msg.get("params") or {}
         try:
             if method == "initialize":
-                resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.1.0"}}}
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.2.0"}}}
             elif method == "tools/list":
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
             elif method == "tools/call":
@@ -389,6 +635,8 @@ async def run_mcp():
                     out = await tg_offload(a["local_path"], a.get("remote_dir", "/vault"), a.get("encrypt", True), a.get("keep_local", False))
                 elif name == "tg_hydrate":
                     out = await tg_hydrate(a["stub_path"], a.get("target_dir"))
+                elif name == "tg_sync_index":
+                    out = await tg_sync_index(a.get("direction") or a.get("action") or "push")
                 else:
                     raise ValueError(f"Unknown tool: {name}")
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(out, indent=2)}]}}
@@ -410,7 +658,7 @@ def main():
         asyncio.run(run_mcp())
         return
     if not args:
-        print("Usage: teledrive-mcp [--mcp | login | ls [prefix] | search <q> | offload <path> [--no-encrypt] [--keep] | hydrate <stub> [dir] | rm <remote_path>]")
+        print("Usage: teledrive-mcp [--mcp | login | ls [prefix] | search <q> | offload <path> [--no-encrypt] [--keep] | hydrate <stub> [dir] | rm <remote_path> | sync-push | sync-pull]")
         return
     cmd, *rest = args
     if cmd == "login":
@@ -427,6 +675,10 @@ def main():
         print(json.dumps(out, indent=2))
     elif cmd == "rm":
         print(json.dumps(asyncio.run(tg_rm(rest[0])), indent=2))
+    elif cmd == "sync-push":
+        print(json.dumps(asyncio.run(tg_sync_index("push")), indent=2))
+    elif cmd == "sync-pull":
+        print(json.dumps(asyncio.run(tg_sync_index("pull")), indent=2))
     else:
         print(f"Unknown command: {cmd}", file=sys.stderr)
         sys.exit(1)

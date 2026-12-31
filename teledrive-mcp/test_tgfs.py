@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Comprehensive unittest suite for tgfs.py (TGFS + Teledrive MCP)."""
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from cryptography.exceptions import InvalidTag
+
+# Ensure local module import works regardless of working directory
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+
+import tgfs  # noqa: E402
+
+
+class BaseTGFSTestCase(unittest.TestCase):
+    """Base test case that isolates tgfs paths into a TemporaryDirectory."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="tgfs-test-")
+        self.tmp_dir = Path(self._tmp.name)
+        self.data_dir = self.tmp_dir / "data"
+        self.conf_path = self.data_dir / "tgfs.json"
+        self.db_path = self.data_dir / "tgfs.db"
+        self.session_path = self.data_dir / "ghostdrive"
+        self.vault_key_path = self.tmp_dir / "config" / ".vault_key"
+
+        self._patcher = patch.multiple(
+            tgfs,
+            DATA_DIR=self.data_dir,
+            CONF_PATH=self.conf_path,
+            DB_PATH=self.db_path,
+            SESSION_PATH=self.session_path,
+            VAULT_KEY_PATH=self.vault_key_path,
+        )
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+
+
+class FakeTelegramClient:
+    """In-memory async mock of Telethon's TelegramClient."""
+
+    def __init__(self) -> None:
+        self.messages: dict[int, bytes] = {}
+        self.next_id = 100
+        self.disconnected = False
+
+    async def send_file(self, entity, file_path: str, caption: str = "", force_document: bool = True):
+        self.next_id += 1
+        msg_id = self.next_id
+        self.messages[msg_id] = Path(file_path).read_bytes()
+        return SimpleNamespace(id=msg_id, media=True, caption=caption)
+
+    async def get_messages(self, entity, ids: int):
+        if ids not in self.messages:
+            return None
+        return SimpleNamespace(id=ids, media=True)
+
+    async def download_media(self, msg, file: str):
+        data = self.messages[msg.id]
+        Path(file).write_bytes(data)
+        return file
+
+    async def delete_messages(self, entity, ids: list[int]):
+        for mid in ids:
+            self.messages.pop(mid, None)
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+class TestCrypto(BaseTGFSTestCase):
+    """Tests for AES-256-GCM encryption, decryption, and tamper detection."""
+
+    def test_encrypt_decrypt_roundtrip_small(self) -> None:
+        plain = self.tmp_dir / "hello.bin"
+        enc = self.tmp_dir / "hello.bin.enc"
+        dec = self.tmp_dir / "hello.dec.bin"
+        payload = b"TGFS secret payload \x00\x01\xfe\xff" * 128
+        plain.write_bytes(payload)
+
+        tgfs.encrypt_file(plain, enc)
+        self.assertTrue(enc.exists())
+        self.assertNotEqual(enc.read_bytes(), payload)
+
+        tgfs.decrypt_file(enc, dec)
+        self.assertEqual(dec.read_bytes(), payload)
+
+    def test_encrypt_decrypt_roundtrip_large_over_4mb(self) -> None:
+        plain = self.tmp_dir / "large.bin"
+        enc = self.tmp_dir / "large.bin.enc"
+        dec = self.tmp_dir / "large.dec.bin"
+
+        # > 4 MB payload (4.25 MB)
+        payload = os.urandom(4 * 1024 * 1024 + 256 * 1024)
+        plain.write_bytes(payload)
+
+        tgfs.encrypt_file(plain, enc)
+        tgfs.decrypt_file(enc, dec)
+
+        self.assertEqual(
+            hashlib.sha256(dec.read_bytes()).hexdigest(),
+            hashlib.sha256(payload).hexdigest(),
+        )
+
+    def test_tamper_flip_byte_raises(self) -> None:
+        plain = self.tmp_dir / "tamper.bin"
+        enc = self.tmp_dir / "tamper.bin.enc"
+        dec = self.tmp_dir / "tamper.dec.bin"
+        plain.write_bytes(b"authentic data " * 64)
+
+        tgfs.encrypt_file(plain, enc)
+        raw = bytearray(enc.read_bytes())
+        raw[-1] ^= 0xFF
+        enc.write_bytes(bytes(raw))
+
+        with self.assertRaises((InvalidTag, ValueError)):
+            tgfs.decrypt_file(enc, dec)
+
+    def test_tamper_truncate_raises(self) -> None:
+        plain = self.tmp_dir / "trunc.bin"
+        enc = self.tmp_dir / "trunc.bin.enc"
+        dec = self.tmp_dir / "trunc.dec.bin"
+        plain.write_bytes(b"data to truncate " * 64)
+
+        tgfs.encrypt_file(plain, enc)
+        raw = enc.read_bytes()
+        enc.write_bytes(raw[: len(raw) // 2])
+
+        with self.assertRaises((InvalidTag, ValueError)):
+            tgfs.decrypt_file(enc, dec)
+
+    def test_vault_key_persists(self) -> None:
+        k1 = tgfs.get_vault_key()
+        k2 = tgfs.get_vault_key()
+        self.assertEqual(len(k1), 32)
+        self.assertEqual(k1, k2)
+        self.assertTrue(self.vault_key_path.exists())
+
+
+class TestSQLiteIndex(BaseTGFSTestCase):
+    """Tests for SQLite index operations."""
+
+    def test_init_mkdir_ls_search_stat(self) -> None:
+        conn = tgfs.init_db()
+        conn.close()
+        self.assertTrue(self.db_path.exists())
+
+        res1 = tgfs.db_mkdir("/projects/alpha")
+        self.assertEqual(res1, {"created": "/projects/alpha"})
+        res2 = tgfs.db_mkdir("projects/beta/")
+        self.assertEqual(res2, {"created": "/projects/beta"})
+
+        all_items = tgfs.db_ls("/")
+        paths = [row["remote_path"] for row in all_items]
+        self.assertEqual(paths, ["/projects/alpha", "/projects/beta"])
+
+        sub_items = tgfs.db_ls("/projects")
+        self.assertEqual(len(sub_items), 2)
+
+        alpha_items = tgfs.db_ls("/projects/alpha")
+        self.assertEqual([r["remote_path"] for r in alpha_items], ["/projects/alpha"])
+
+        stat = tgfs.db_stat("/projects/alpha")
+        self.assertEqual(stat["remote_path"], "/projects/alpha")
+        self.assertEqual(stat["kind"], "folder")
+
+        hits = tgfs.db_search("beta")
+        self.assertEqual([r["remote_path"] for r in hits], ["/projects/beta"])
+        self.assertEqual(tgfs.db_search("nonexistent_xyz"), [])
+
+    def test_db_stat_missing_raises_file_not_found(self) -> None:
+        conn = tgfs.init_db()
+        conn.close()
+        with self.assertRaises(FileNotFoundError):
+            tgfs.db_stat("/does/not/exist")
+
+
+class TestOffloadHydrate(BaseTGFSTestCase):
+    """Tests for tg_offload and tg_hydrate with a mocked Telegram client."""
+
+    def test_offload_and_hydrate_file_encrypted(self) -> None:
+        work_dir = self.tmp_dir / "work"
+        work_dir.mkdir()
+        src_file = work_dir / "sample.txt"
+        original_bytes = b"Hello Teledrive! " * 500
+        src_file.write_bytes(original_bytes)
+        expected_sha = hashlib.sha256(original_bytes).hexdigest()
+
+        fake_client = FakeTelegramClient()
+        fake_entity = SimpleNamespace(id=999001)
+
+        async def fake_get_client():
+            return fake_client, {"channel_id": 999001}
+
+        async def fake_resolve_channel(client, cfg):
+            return fake_entity
+
+        with (
+            patch.object(tgfs, "get_client", side_effect=fake_get_client),
+            patch.object(tgfs, "resolve_channel", side_effect=fake_resolve_channel),
+        ):
+            offload_res = asyncio.run(
+                tgfs.tg_offload(str(src_file), remote_dir="/vault", encrypt=True, keep_local=False)
+            )
+            stub_path = Path(offload_res["stub_path"])
+            self.assertTrue(stub_path.is_file())
+            self.assertFalse(src_file.exists(), "Local file should be deleted after offload")
+            self.assertTrue(fake_client.disconnected)
+
+            stub_data = json.loads(stub_path.read_text())
+            self.assertEqual(stub_data["original_name"], "sample.txt")
+            self.assertTrue(stub_data["encrypted"])
+            self.assertFalse(stub_data["is_dir"])
+            self.assertIn(stub_data["msg_id"], fake_client.messages)
+
+            stat = tgfs.db_stat(stub_data["remote_path"])
+            self.assertEqual(stat["msg_id"], stub_data["msg_id"])
+            self.assertEqual(stat["sha256"], stub_data["sha256"])
+
+            restore_dir = self.tmp_dir / "restored"
+            hydrate_res = asyncio.run(tgfs.tg_hydrate(str(stub_path), target_dir=str(restore_dir)))
+            self.assertTrue(hydrate_res["sha256_verified"])
+
+            restored_file = Path(hydrate_res["restored_to"])
+            self.assertTrue(restored_file.is_file())
+            self.assertEqual(restored_file.read_bytes(), original_bytes)
+            self.assertEqual(tgfs.sha256_file(restored_file), expected_sha)
+
+    def test_offload_and_hydrate_directory(self) -> None:
+        src_dir = self.tmp_dir / "bundle"
+        (src_dir / "nested").mkdir(parents=True)
+        (src_dir / "a.txt").write_text("file-a")
+        (src_dir / "nested" / "b.bin").write_bytes(b"\x00\x01\x02\x03" * 64)
+
+        fake_client = FakeTelegramClient()
+        fake_entity = SimpleNamespace(id=999001)
+
+        async def fake_get_client():
+            return fake_client, {"channel_id": 999001}
+
+        async def fake_resolve_channel(client, cfg):
+            return fake_entity
+
+        with (
+            patch.object(tgfs, "get_client", side_effect=fake_get_client),
+            patch.object(tgfs, "resolve_channel", side_effect=fake_resolve_channel),
+        ):
+            offload_res = asyncio.run(
+                tgfs.tg_offload(str(src_dir), remote_dir="/vault", encrypt=True, keep_local=False)
+            )
+            stub_path = Path(offload_res["stub_path"])
+            self.assertTrue(stub_path.is_file())
+            self.assertFalse(src_dir.exists(), "Local directory should be deleted after offload")
+
+            restore_dir = self.tmp_dir / "restored_dir"
+            hydrate_res = asyncio.run(tgfs.tg_hydrate(str(stub_path), target_dir=str(restore_dir)))
+            self.assertTrue(hydrate_res["sha256_verified"])
+            restored_root = Path(hydrate_res["restored_to"])
+            self.assertEqual((restored_root / "a.txt").read_text(), "file-a")
+            self.assertEqual((restored_root / "nested" / "b.bin").read_bytes(), b"\x00\x01\x02\x03" * 64)
+
+    def test_hydrate_detects_corrupted_remote_payload(self) -> None:
+        src_file = self.tmp_dir / "verify.txt"
+        src_file.write_bytes(b"integrity check payload")
+
+        fake_client = FakeTelegramClient()
+        fake_entity = SimpleNamespace(id=999001)
+
+        async def fake_get_client():
+            return fake_client, {"channel_id": 999001}
+
+        async def fake_resolve_channel(client, cfg):
+            return fake_entity
+
+        with (
+            patch.object(tgfs, "get_client", side_effect=fake_get_client),
+            patch.object(tgfs, "resolve_channel", side_effect=fake_resolve_channel),
+        ):
+            offload_res = asyncio.run(
+                tgfs.tg_offload(str(src_file), remote_dir="/vault", encrypt=False, keep_local=False)
+            )
+            msg_id = offload_res["stub"]["msg_id"]
+            fake_client.messages[msg_id] = b"corrupted bytes"
+
+            with self.assertRaises(ValueError):
+                asyncio.run(tgfs.tg_hydrate(offload_res["stub_path"], target_dir=str(self.tmp_dir / "out")))
+
+
+class TestMCPJsonRpcStdio(BaseTGFSTestCase):
+    """Tests for MCP JSON-RPC stdio protocol handling."""
+
+    def test_mcp_inprocess_initialize_list_mkdir_ls(self) -> None:
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "tg_mkdir", "arguments": {"remote_path": "/mcp-folder"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "tg_ls", "arguments": {"prefix": "/"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "tg_stat", "arguments": {"remote_path": "/missing"}},
+            },
+        ]
+        stdin_buf = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n")
+        stdout_buf = io.StringIO()
+
+        with patch.object(sys, "stdin", stdin_buf), patch.object(sys, "stdout", stdout_buf):
+            asyncio.run(tgfs.run_mcp())
+
+        responses = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(responses), 5)
+
+        # 1. initialize
+        self.assertEqual(responses[0]["id"], 1)
+        self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "teledrive-mcp")
+        self.assertIn("tools", responses[0]["result"]["capabilities"])
+
+        # 2. tools/list
+        self.assertEqual(responses[1]["id"], 2)
+        tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
+        self.assertTrue({"tg_ls", "tg_mkdir", "tg_offload", "tg_hydrate", "tg_stat"}.issubset(tool_names))
+
+        # 3. tools/call tg_mkdir
+        self.assertEqual(responses[2]["id"], 3)
+        mkdir_out = json.loads(responses[2]["result"]["content"][0]["text"])
+        self.assertEqual(mkdir_out, {"created": "/mcp-folder"})
+
+        # 4. tools/call tg_ls
+        self.assertEqual(responses[3]["id"], 4)
+        ls_out = json.loads(responses[3]["result"]["content"][0]["text"])
+        self.assertEqual([item["remote_path"] for item in ls_out], ["/mcp-folder"])
+
+        # 5. tools/call tg_stat missing -> isError
+        self.assertEqual(responses[4]["id"], 5)
+        self.assertTrue(responses[4]["result"].get("isError"))
+
+    def test_mcp_subprocess_stdio(self) -> None:
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "tg_mkdir", "arguments": {"remote_path": "/subproc-dir"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "tg_ls", "arguments": {"prefix": "/"}},
+            },
+        ]
+        env = os.environ.copy()
+        env["TGFS_DATA_DIR"] = str(self.data_dir)
+        env["TGFS_VAULT_KEY"] = str(self.vault_key_path)
+
+        proc = subprocess.run(
+            [sys.executable, str(THIS_DIR / "tgfs.py"), "--mcp"],
+            input="\n".join(json.dumps(r) for r in requests) + "\n",
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(len(responses), 4)
+        self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "teledrive-mcp")
+        ls_out = json.loads(responses[3]["result"]["content"][0]["text"])
+        self.assertEqual([item["remote_path"] for item in ls_out], ["/subproc-dir"])
+
+
+if __name__ == "__main__":
+    unittest.main()
