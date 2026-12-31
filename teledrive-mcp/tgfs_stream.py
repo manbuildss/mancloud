@@ -196,6 +196,29 @@ class BoundedLRUBlockCache:
             out.extend(chunk[cstart:cend])
         return bytes(out)
 
+    def preload_head_tail(self, file_key: str, total_size: int) -> None:
+        """Warm chunk 0 and last chunk (moov atom / ZIP Central Directory) in background."""
+        if total_size <= 0:
+            return
+        total_chunks = (total_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+        targets = [0] if total_chunks == 1 else [0, total_chunks - 1]
+        tasks = self._prefetch_tasks.setdefault(file_key, set())
+        for idx in targets:
+            nkey = (file_key, idx)
+            if nkey in self._cache or nkey in self._in_flight:
+                continue
+
+            async def _warm(cidx: int = idx):
+                async with self._prefetch_sem:
+                    try:
+                        await self.get_chunk(file_key, cidx, total_chunks, prefetch=False)
+                    except Exception:
+                        pass
+
+            t = asyncio.create_task(_warm())
+            tasks.add(t)
+            t.add_done_callback(lambda done, fk=file_key: self._prefetch_tasks.get(fk, set()).discard(done))
+
     def close(self) -> None:
         for fk in list(self._prefetch_tasks):
             self._cancel_prefetch(fk)
@@ -300,9 +323,11 @@ class StreamingHTTPServer:
         host: str = "127.0.0.1",
         port: int = 8091,
         token: str | None = None,
+        thumb_resolver: Callable[[str], bytes | None] | None = None,
     ):
         self.cache = cache
         self.resolver = resolver
+        self.thumb_resolver = thumb_resolver
         self.host = host
         self.port = port
         self.token = token or secrets.token_hex(16)
@@ -325,6 +350,10 @@ class StreamingHTTPServer:
     def stream_url(self, remote_path: str) -> str:
         from urllib.parse import quote
         return f"http://{self.host}:{self.port}/stream{quote(remote_path)}?token={self.token}"
+
+    def thumb_url(self, remote_path: str) -> str:
+        from urllib.parse import quote
+        return f"http://{self.host}:{self.port}/thumb{quote(remote_path)}?token={self.token}"
 
     async def _send_error(
         self, writer: asyncio.StreamWriter, code: int, reason: str, body_text: str | None = None, extra_headers: str = ""
@@ -370,6 +399,25 @@ class StreamingHTTPServer:
             req_token = (qs.get("token") or [""])[0] or headers.get("x-tgfs-token", "")
             if not secrets.compare_digest(req_token, self.token):
                 await self._send_error(writer, 403, "Forbidden")
+                return
+
+            if parsed.path.startswith("/thumb/") and self.thumb_resolver is not None:
+                remote_path = "/" + unquote(parsed.path[len("/thumb/"):]).lstrip("/")
+                thumb_bytes = self.thumb_resolver(remote_path)
+                if not thumb_bytes:
+                    await self._send_error(writer, 404, "Thumbnail Not Found")
+                    return
+                ctype = "image/webp" if thumb_bytes[:4] == b"RIFF" else "image/jpeg"
+                hdr = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: {ctype}\r\n"
+                    f"Content-Length: {len(thumb_bytes)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                writer.write(hdr)
+                if method == "GET":
+                    writer.write(thumb_bytes)
+                await writer.drain()
                 return
 
             if not parsed.path.startswith("/stream/"):

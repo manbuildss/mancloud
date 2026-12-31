@@ -519,5 +519,125 @@ class TestStreamingEngine(BaseTGFSTestCase):
         asyncio.run(run())
 
 
+class TestTelegramAndroidUpgrades(BaseTGFSTestCase):
+    """Tests for WAL+FTS5+tags, Forum Topic routing, preload_head_tail, /thumb/, and micro-thumbnails."""
+
+    def test_wal_fts5_tags_and_archive_entries(self) -> None:
+        with tgfs.init_db() as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(mode.lower(), "wal")
+            conn.execute(
+                """
+                INSERT INTO files (remote_path, kind, msg_id, size, sha256, encrypted, tags, archive_entries, created_at)
+                VALUES (?, 'file', 101, 1234, 'abc', 1, '["anime","4k"]', '["episodes/ep01.mkv","subs/en.ass"]', '2026-01-01T00:00:00Z')
+                """,
+                ("/vault/season1.zip.enc",),
+            )
+            conn.commit()
+
+        # Search by zip inner filename (archive_entries)
+        hits_zip = tgfs.db_search("ep01")
+        self.assertEqual([h["remote_path"] for h in hits_zip], ["/vault/season1.zip.enc"])
+
+        # Update tags via tg_tag and search by new tag
+        tagged = tgfs.tg_tag("/vault/season1.zip.enc", ["bluray", "favorite"])
+        self.assertEqual(tagged["tags"], ["bluray", "favorite"])
+        hits_tag = tgfs.db_search("bluray")
+        self.assertEqual([h["remote_path"] for h in hits_tag], ["/vault/season1.zip.enc"])
+
+    def test_forum_topic_routing(self) -> None:
+        cfg = {
+            "topics": {
+                "movies": 12,
+                ".zip": 34,
+                "apk": 56,
+                "default": 99,
+            }
+        }
+        self.assertEqual(tgfs.resolve_topic_id("/vault/clip.mp4", tags=["Movies"], cfg=cfg), 12)
+        self.assertEqual(tgfs.resolve_topic_id("/vault/pack.zip.enc", cfg=cfg), 34)
+        self.assertEqual(tgfs.resolve_topic_id("/vault/app.apk", cfg=cfg), 56)
+        self.assertEqual(tgfs.resolve_topic_id("/vault/notes.txt", cfg=cfg), 99)
+        self.assertEqual(tgfs.resolve_topic_id("/vault/notes.txt", explicit_topic_id=777, cfg=cfg), 777)
+
+    def test_preload_head_tail_and_thumb_route(self) -> None:
+        import urllib.request
+        import urllib.error
+        import tgfs_stream
+
+        fetched: list[int] = []
+
+        async def fake_fetch(file_key: str, chunk_idx: int) -> bytes:
+            fetched.append(chunk_idx)
+            return b"X" * tgfs_stream.CHUNK_SIZE
+
+        async def run():
+            total_size = tgfs_stream.CHUNK_SIZE * 4  # chunks 0, 1, 2, 3
+            cache = tgfs_stream.BoundedLRUBlockCache(fake_fetch, prefetch_ahead=0)
+            cache.preload_head_tail("/vault/video.mp4", total_size)
+            pending = list(cache._prefetch_tasks.get("/vault/video.mp4", ()))
+            if pending:
+                await asyncio.gather(*pending)
+            self.assertEqual(sorted(fetched), [0, 3])
+
+            def resolve(rpath: str) -> dict:
+                return {"remote_path": rpath, "size": total_size}
+
+            def thumb_res(rpath: str) -> bytes | None:
+                if rpath == "/vault/video.mp4":
+                    return b"RIFF\x00\x00\x00\x00WEBPfake"
+                return None
+
+            srv = tgfs_stream.StreamingHTTPServer(cache, resolve, port=0, thumb_resolver=thumb_res)
+            await srv.start()
+            try:
+                turl = srv.thumb_url("/vault/video.mp4")
+
+                def _checks():
+                    with urllib.request.urlopen(turl) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.read(), b"RIFF\x00\x00\x00\x00WEBPfake")
+
+                    bad_url = turl.split("?")[0] + "?token=bad"
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_url)
+                    self.assertEqual(ctx.exception.code, 403)
+
+                    miss_url = srv.thumb_url("/vault/missing.mp4")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                        urllib.request.urlopen(miss_url)
+                    self.assertEqual(ctx404.exception.code, 404)
+
+                await asyncio.to_thread(_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(run())
+
+    def test_micro_thumbnail_encrypt_decrypt_roundtrip(self) -> None:
+        from PIL import Image
+
+        img_path = self.tmp_dir / "sample.png"
+        Image.new("RGB", (640, 480), color=(40, 120, 220)).save(img_path, format="PNG")
+        remote_path = "/vault/sample.png.zst.enc"
+        tpath, mmeta = tgfs._generate_micro_thumb_and_meta(img_path, remote_path)
+        self.assertTrue(tpath and Path(tpath).is_file())
+        self.assertEqual(mmeta["width"], 640)
+        self.assertEqual(mmeta["height"], 480)
+        self.assertLessEqual(mmeta["thumb_bytes"], tgfs.MAX_THUMB_BYTES)
+
+        with tgfs.init_db() as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, size, sha256, encrypted, thumb_path, media_meta, created_at) VALUES (?, 'file', 1, 100, 's', 1, ?, ?, '2026-01-01T00:00:00Z')",
+                (remote_path, tpath, json.dumps(mmeta)),
+            )
+            conn.commit()
+
+        dec_webp = tgfs._read_micro_thumb(remote_path)
+        self.assertIsNotNone(dec_webp)
+        self.assertTrue(dec_webp.startswith(b"RIFF"))
+        self.assertIn(b"WEBP", dec_webp[:16])
+
+
 if __name__ == "__main__":
     unittest.main()

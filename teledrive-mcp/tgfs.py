@@ -103,6 +103,8 @@ def init_db() -> sqlite3.Connection:
     if DB_PATH.exists():
         os.chmod(DB_PATH, 0o600)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS files (
@@ -114,15 +116,90 @@ def init_db() -> sqlite3.Connection:
             size INTEGER DEFAULT 0,
             sha256 TEXT DEFAULT '',
             encrypted INTEGER DEFAULT 1,
+            tags TEXT DEFAULT '[]',
+            topic_id INTEGER,
+            archive_entries TEXT DEFAULT '[]',
+            media_meta TEXT DEFAULT '{}',
+            thumb_path TEXT DEFAULT '',
             created_at TEXT NOT NULL
         )
         """
     )
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(files)").fetchall()}
-    if "msg_ids" not in cols:
-        conn.execute("ALTER TABLE files ADD COLUMN msg_ids TEXT DEFAULT '[]'")
-    if "part_sizes" not in cols:
-        conn.execute("ALTER TABLE files ADD COLUMN part_sizes TEXT DEFAULT '[]'")
+    migrations = {
+        "msg_ids": "TEXT DEFAULT '[]'",
+        "part_sizes": "TEXT DEFAULT '[]'",
+        "tags": "TEXT DEFAULT '[]'",
+        "topic_id": "INTEGER",
+        "archive_entries": "TEXT DEFAULT '[]'",
+        "media_meta": "TEXT DEFAULT '{}'",
+        "thumb_path": "TEXT DEFAULT ''",
+    }
+    for col, col_def in migrations.items():
+        if col not in cols:
+            conn.execute(f"ALTER TABLE files ADD COLUMN {col} {col_def}")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS upload_state (
+            upload_key TEXT PRIMARY KEY,
+            file_id INTEGER NOT NULL,
+            remote_path TEXT NOT NULL,
+            total_parts INTEGER NOT NULL,
+            part_size INTEGER NOT NULL,
+            completed_parts TEXT DEFAULT '[]',
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    try:
+        has_fts5 = bool(
+            conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0]
+        )
+    except sqlite3.Error:
+        has_fts5 = False
+    if has_fts5:
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+                remote_path,
+                tags,
+                archive_entries,
+                content='files',
+                content_rowid='rowid'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+                INSERT INTO files_fts(rowid, remote_path, tags, archive_entries)
+                VALUES (new.rowid, new.remote_path, COALESCE(new.tags, '[]'), COALESCE(new.archive_entries, '[]'));
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+                INSERT INTO files_fts(files_fts, rowid, remote_path, tags, archive_entries)
+                VALUES ('delete', old.rowid, old.remote_path, COALESCE(old.tags, '[]'), COALESCE(old.archive_entries, '[]'));
+            END
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+                INSERT INTO files_fts(files_fts, rowid, remote_path, tags, archive_entries)
+                VALUES ('delete', old.rowid, old.remote_path, COALESCE(old.tags, '[]'), COALESCE(old.archive_entries, '[]'));
+                INSERT INTO files_fts(rowid, remote_path, tags, archive_entries)
+                VALUES (new.rowid, new.remote_path, COALESCE(new.tags, '[]'), COALESCE(new.archive_entries, '[]'));
+            END
+            """
+        )
+        # Backfill FTS index if existing rows were migrated before triggers existed
+        fts_count = conn.execute("SELECT COUNT(*) FROM files_fts").fetchone()[0]
+        files_count = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        if files_count > 0 and fts_count == 0:
+            conn.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')")
     conn.commit()
     return conn
 
@@ -285,14 +362,118 @@ def db_stat(remote_path: str) -> dict:
     return dict(row)
 
 
+def _normalize_tags(tags: list[str] | str | None) -> list[str]:
+    if tags is None:
+        return []
+    if isinstance(tags, str):
+        raw = [t.strip() for t in tags.split(",")]
+    else:
+        raw = [str(t).strip() for t in tags]
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in raw:
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def resolve_topic_id(
+    remote_path: str,
+    tags: list[str] | str | None = None,
+    explicit_topic_id: int | None = None,
+    cfg: dict | None = None,
+) -> int | None:
+    """Resolve Telegram Forum Topic ID (message_thread_id) from explicit arg, tags, or extension."""
+    if explicit_topic_id is not None:
+        return int(explicit_topic_id)
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except Exception:
+            return None
+    topics = cfg.get("topics")
+    if not isinstance(topics, dict) or not topics:
+        return None
+    lower_topics = {str(k).lower(): v for k, v in topics.items() if v is not None}
+    for tag in _normalize_tags(tags):
+        tkey = tag.lower()
+        if tkey in lower_topics:
+            return int(lower_topics[tkey])
+    name = remote_path.rsplit("/", 1)[-1].lower()
+    for suffix in (".enc", ".zst", ".tar"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+    ext = Path(name).suffix.lower()
+    if ext:
+        if ext in lower_topics:
+            return int(lower_topics[ext])
+        if ext.lstrip(".") in lower_topics:
+            return int(lower_topics[ext.lstrip(".")])
+    if "default" in lower_topics:
+        return int(lower_topics["default"])
+    return None
+
+
 def db_search(query: str) -> list[dict]:
-    escaped = f"%{_escape_like(query)}%"
+    q = query.strip()
+    if not q:
+        return []
     with closing(init_db()) as conn:
+        has_fts = False
+        try:
+            has_fts = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='files_fts'"
+                ).fetchone()
+            )
+        except sqlite3.Error:
+            has_fts = False
+
+        if has_fts:
+            tokens = [tok.replace('"', '""') for tok in q.split() if tok]
+            fts_query = " AND ".join(f'"{tok}"*' for tok in tokens)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT f.* FROM files f
+                    JOIN files_fts ON files_fts.rowid = f.rowid
+                    WHERE files_fts MATCH ?
+                    ORDER BY bm25(files_fts), f.remote_path
+                    LIMIT 50
+                    """,
+                    (fts_query,),
+                ).fetchall()
+                if rows:
+                    return [dict(r) for r in rows]
+            except sqlite3.Error:
+                pass
+
+        escaped = f"%{_escape_like(q)}%"
         rows = conn.execute(
-            "SELECT * FROM files WHERE remote_path LIKE ? ESCAPE '\\' ORDER BY remote_path LIMIT 50",
-            (escaped,),
+            """
+            SELECT * FROM files
+            WHERE remote_path LIKE ? ESCAPE '\\'
+               OR COALESCE(tags, '[]') LIKE ? ESCAPE '\\'
+               OR COALESCE(archive_entries, '[]') LIKE ? ESCAPE '\\'
+            ORDER BY remote_path
+            LIMIT 50
+            """,
+            (escaped, escaped, escaped),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def tg_tag(remote_path: str, tags: list[str] | str) -> dict:
+    norm = "/" + remote_path.strip("/")
+    norm_tags = _normalize_tags(tags)
+    with closing(init_db()) as conn:
+        row = conn.execute("SELECT remote_path FROM files WHERE remote_path = ?", (norm,)).fetchone()
+        if not row:
+            raise FileNotFoundError(f"Not found in index: {norm}")
+        conn.execute("UPDATE files SET tags = ? WHERE remote_path = ?", (json.dumps(norm_tags), norm))
+        conn.commit()
+    return {"remote_path": norm, "tags": norm_tags}
 
 
 def db_mkdir(remote_path: str) -> dict:
@@ -307,13 +488,118 @@ def db_mkdir(remote_path: str) -> dict:
     return {"created": norm}
 
 
-async def upload_file_parts(client: TelegramClient, entity, src: Path, remote_path: str) -> tuple[list[int], list[int]]:
+PARALLEL_UPLOAD_THRESHOLD = 10 * 1024 * 1024  # 10 MiB
+UPLOAD_PART_SIZE = 512 * 1024  # 512 KiB (MTProto SaveBigFilePartRequest max)
+
+
+async def _send_document(client: TelegramClient, entity, file_obj, caption: str, topic_id: int | None = None):
+    kwargs = {"caption": caption, "force_document": True}
+    if topic_id is not None:
+        kwargs["reply_to"] = int(topic_id)
+    return await with_flood_retry(client.send_file, entity, file_obj, **kwargs)
+
+
+async def _upload_big_file_parallel(client: TelegramClient, entity, src: Path, caption: str, remote_key: str, topic_id: int | None = None):
+    """Upload a file >10 MiB in parallel 512 KiB MTProto parts with SQLite resume state."""
+    from telethon.tl.functions.upload import SaveBigFilePartRequest
+    from telethon.tl.types import InputFileBig
+
+    file_size = src.stat().st_size
+    total_parts = (file_size + UPLOAD_PART_SIZE - 1) // UPLOAD_PART_SIZE
+    upload_key = hashlib.sha256(f"{remote_key}:{file_size}:{src.stat().st_mtime_ns}".encode()).hexdigest()
+
+    completed: set[int] = set()
+    file_id: int | None = None
+    now = datetime.now(timezone.utc).isoformat()
+    with closing(init_db()) as conn:
+        row = conn.execute("SELECT * FROM upload_state WHERE upload_key = ?", (upload_key,)).fetchone()
+        if row and int(row["total_parts"]) == total_parts and int(row["part_size"]) == UPLOAD_PART_SIZE:
+            file_id = int(row["file_id"])
+            completed = set(json.loads(row["completed_parts"] or "[]"))
+        else:
+            file_id = secrets.randbits(63)
+            conn.execute(
+                "INSERT OR REPLACE INTO upload_state (upload_key, file_id, remote_path, total_parts, part_size, completed_parts, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (upload_key, file_id, remote_key, total_parts, UPLOAD_PART_SIZE, "[]", now),
+            )
+            conn.commit()
+
+    max_workers = 4
+    sem = asyncio.Semaphore(max_workers)
+    state_lock = asyncio.Lock()
+    dirty_count = 0
+
+    def _read_part(idx: int) -> bytes:
+        with src.open("rb") as f:
+            f.seek(idx * UPLOAD_PART_SIZE)
+            return f.read(UPLOAD_PART_SIZE)
+
+    async def _upload_one(part_idx: int) -> None:
+        nonlocal dirty_count, sem
+        chunk = await asyncio.to_thread(_read_part, part_idx)
+        for attempt in range(MAX_FLOOD_RETRIES + 1):
+            async with sem:
+                try:
+                    ok = await client(
+                        SaveBigFilePartRequest(
+                            file_id=file_id,
+                            file_part=part_idx,
+                            file_total_parts=total_parts,
+                            bytes=chunk,
+                        )
+                    )
+                    if not ok:
+                        raise RuntimeError(f"SaveBigFilePartRequest returned False for part {part_idx}")
+                    break
+                except FloodWaitError as exc:
+                    if attempt >= MAX_FLOOD_RETRIES:
+                        raise RuntimeError(f"Telegram FloodWaitError exceeded retries (wait={exc.seconds}s)") from exc
+                    wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
+                    if max_workers > 1:
+                        sem = asyncio.Semaphore(max(1, max_workers // 2))
+                    await asyncio.sleep(wait_sec)
+        async with state_lock:
+            completed.add(part_idx)
+            dirty_count += 1
+            if dirty_count >= 8 or len(completed) == total_parts:
+                dirty_count = 0
+                with closing(init_db()) as conn:
+                    conn.execute(
+                        "UPDATE upload_state SET completed_parts = ?, updated_at = ? WHERE upload_key = ?",
+                        (json.dumps(sorted(completed)), datetime.now(timezone.utc).isoformat(), upload_key),
+                    )
+                    conn.commit()
+
+    pending = [i for i in range(total_parts) if i not in completed]
+    if pending:
+        await asyncio.gather(*(_upload_one(i) for i in pending))
+
+    input_file = InputFileBig(id=file_id, parts=total_parts, name=src.name)
+    msg = await _send_document(client, entity, input_file, caption, topic_id=topic_id)
+    with closing(init_db()) as conn:
+        conn.execute("DELETE FROM upload_state WHERE upload_key = ?", (upload_key,))
+        conn.commit()
+    return msg
+
+
+async def upload_file_parts(
+    client: TelegramClient,
+    entity,
+    src: Path,
+    remote_path: str,
+    topic_id: int | None = None,
+) -> tuple[list[int], list[int]]:
     """Upload a file to Telegram, splitting into <= PART_MAX_BYTES parts if needed. Returns (msg_ids, part_sizes)."""
     file_size = src.stat().st_size
+    can_parallel = isinstance(client, TelegramClient) and callable(client)
+
     if file_size <= PART_MAX_BYTES:
-        msg = await with_flood_retry(
-            client.send_file, entity, str(src), caption=f"tgfs:{remote_path}", force_document=True
-        )
+        if can_parallel and file_size > PARALLEL_UPLOAD_THRESHOLD:
+            msg = await _upload_big_file_parallel(
+                client, entity, src, f"tgfs:{remote_path}", remote_path, topic_id=topic_id
+            )
+        else:
+            msg = await _send_document(client, entity, str(src), f"tgfs:{remote_path}", topic_id=topic_id)
         return [msg.id], [file_size]
 
     total_parts = (file_size + PART_MAX_BYTES - 1) // PART_MAX_BYTES
@@ -336,9 +622,17 @@ async def upload_file_parts(client: TelegramClient, entity, src: Path, remote_pa
                             written += len(buf)
                             remaining -= len(buf)
                     caption = f"tgfs:{remote_path} [part {part_idx + 1}/{total_parts}]"
-                    msg = await with_flood_retry(
-                        client.send_file, entity, str(part_path), caption=caption, force_document=True
-                    )
+                    if can_parallel and written > PARALLEL_UPLOAD_THRESHOLD:
+                        msg = await _upload_big_file_parallel(
+                            client,
+                            entity,
+                            part_path,
+                            caption,
+                            f"{remote_path}#part{part_idx + 1}",
+                            topic_id=topic_id,
+                        )
+                    else:
+                        msg = await _send_document(client, entity, str(part_path), caption, topic_id=topic_id)
                     part_path.unlink(missing_ok=True)
                     msg_ids.append(msg.id)
                     part_sizes.append(written)
@@ -386,26 +680,207 @@ async def download_file_parts(client: TelegramClient, entity, msg_ids: list[int]
         os.replace(assembled, dest)
 
 
-async def tg_write(local_path: str, remote_path: str) -> dict:
+THUMBS_DIR_NAME = "thumbs"
+MAX_THUMB_BYTES = 15 * 1024
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
+
+
+def _thumb_dir() -> Path:
+    d = DATA_DIR / THUMBS_DIR_NAME
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _encrypt_thumb_bytes(raw: bytes, out_path: Path) -> None:
+    aes = AESGCM(get_vault_key())
+    nonce = secrets.token_bytes(12)
+    ct = aes.encrypt(nonce, raw, b"tgfs-thumb-v1")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(nonce + ct)
+    os.chmod(out_path, 0o600)
+
+
+def _read_micro_thumb(remote_path: str) -> bytes | None:
+    try:
+        meta = db_stat(remote_path)
+    except FileNotFoundError:
+        return None
+    tpath = meta.get("thumb_path") or ""
+    if not tpath:
+        return None
+    p = Path(tpath)
+    if not p.is_file():
+        return None
+    data = p.read_bytes()
+    if len(data) < 28:
+        return None
+    aes = AESGCM(get_vault_key())
+    return aes.decrypt(data[:12], data[12:], b"tgfs-thumb-v1")
+
+
+def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, dict]:
+    """Generate an encrypted <=15 KiB WebP micro-thumbnail and media_meta dict for images/videos."""
+    if not src.is_file():
+        return "", {}
+    ext = src.suffix.lower()
+    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+        return "", {}
+
+    meta: dict = {"kind": "image" if ext in IMAGE_EXTS else "video"}
+    raw_thumb: bytes | None = None
+
+    if ext in IMAGE_EXTS:
+        try:
+            from PIL import Image
+            import io
+
+            with Image.open(src) as img:
+                meta["width"], meta["height"] = img.size
+                work = img.convert("RGB")
+                for max_dim, qual in ((320, 65), (240, 50), (160, 35)):
+                    copy = work.copy()
+                    copy.thumbnail((max_dim, max_dim))
+                    buf = io.BytesIO()
+                    copy.save(buf, format="WEBP", quality=qual, method=4)
+                    candidate = buf.getvalue()
+                    if len(candidate) <= MAX_THUMB_BYTES:
+                        raw_thumb = candidate
+                        break
+        except Exception:
+            pass
+    elif ext in VIDEO_EXTS:
+        ffprobe_bin = shutil.which("ffprobe")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffprobe_bin:
+            try:
+                proc = subprocess.run(
+                    [
+                        ffprobe_bin,
+                        "-v",
+                        "quiet",
+                        "-print_format",
+                        "json",
+                        "-show_format",
+                        "-show_streams",
+                        str(src),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    probe = json.loads(proc.stdout)
+                    fmt_info = probe.get("format") or {}
+                    if fmt_info.get("duration") is not None:
+                        meta["duration"] = round(float(fmt_info["duration"]), 2)
+                    for st in probe.get("streams") or []:
+                        if st.get("codec_type") == "video" and "video_codec" not in meta:
+                            meta["video_codec"] = st.get("codec_name")
+                            meta["width"] = st.get("width")
+                            meta["height"] = st.get("height")
+                        elif st.get("codec_type") == "audio" and "audio_codec" not in meta:
+                            meta["audio_codec"] = st.get("codec_name")
+            except Exception:
+                pass
+        if ffmpeg_bin:
+            try:
+                with tempfile.TemporaryDirectory(prefix="tg-thumb-") as tmp:
+                    out_webp = Path(tmp) / "thumb.webp"
+                    seek_sec = "1" if float(meta.get("duration", 2) or 2) >= 2 else "0"
+                    for scale, q in ((320, 55), (200, 35)):
+                        proc = subprocess.run(
+                            [
+                                ffmpeg_bin,
+                                "-y",
+                                "-ss",
+                                seek_sec,
+                                "-i",
+                                str(src),
+                                "-vframes",
+                                "1",
+                                "-vf",
+                                f"scale='min({scale},iw)':-2",
+                                "-q:v",
+                                str(q),
+                                str(out_webp),
+                            ],
+                            capture_output=True,
+                            timeout=15,
+                        )
+                        if proc.returncode == 0 and out_webp.is_file():
+                            candidate = out_webp.read_bytes()
+                            if len(candidate) <= MAX_THUMB_BYTES:
+                                raw_thumb = candidate
+                                break
+            except Exception:
+                pass
+
+    thumb_path_str = ""
+    if raw_thumb:
+        digest = hashlib.sha256(remote_path.encode()).hexdigest()[:16]
+        tpath = _thumb_dir() / f"{digest}.webp.enc"
+        _encrypt_thumb_bytes(raw_thumb, tpath)
+        thumb_path_str = str(tpath)
+        meta["thumb_bytes"] = len(raw_thumb)
+    return thumb_path_str, meta
+
+
+async def tg_write(
+    local_path: str,
+    remote_path: str,
+    tags: list[str] | str | None = None,
+    topic_id: int | None = None,
+) -> dict:
     src = Path(local_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Local file not found: {src}")
     norm = "/" + remote_path.strip("/")
+    norm_tags = _normalize_tags(tags)
+    thumb_path_str, media_meta = _generate_micro_thumb_and_meta(src, norm)
     client, cfg = await get_client()
     try:
         entity = await resolve_channel(client, cfg)
-        msg_ids, part_sizes = await upload_file_parts(client, entity, src, norm)
+        resolved_topic = resolve_topic_id(norm, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
+        msg_ids, part_sizes = await upload_file_parts(client, entity, src, norm, topic_id=resolved_topic)
         sha = sha256_file(src)
         size = src.stat().st_size
         now = datetime.now(timezone.utc).isoformat()
         with closing(init_db()) as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, 0, ?)",
-                (norm, msg_ids[0], json.dumps(msg_ids), json.dumps(part_sizes), size, sha, now),
+                """
+                INSERT OR REPLACE INTO files
+                (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, created_at)
+                VALUES (?, 'file', ?, ?, ?, ?, ?, 0, ?, ?, '[]', ?, ?, ?)
+                """,
+                (
+                    norm,
+                    msg_ids[0],
+                    json.dumps(msg_ids),
+                    json.dumps(part_sizes),
+                    size,
+                    sha,
+                    json.dumps(norm_tags),
+                    resolved_topic,
+                    json.dumps(media_meta),
+                    thumb_path_str,
+                    now,
+                ),
             )
             conn.commit()
         _invalidate_stream_cache(norm)
-        return {"remote_path": norm, "msg_id": msg_ids[0], "msg_ids": msg_ids, "part_sizes": part_sizes, "size": size, "sha256": sha}
+        return {
+            "remote_path": norm,
+            "msg_id": msg_ids[0],
+            "msg_ids": msg_ids,
+            "part_sizes": part_sizes,
+            "size": size,
+            "sha256": sha,
+            "tags": norm_tags,
+            "topic_id": resolved_topic,
+            "media_meta": media_meta,
+            "thumb_path": thumb_path_str,
+        }
     finally:
         await client.disconnect()
 
@@ -433,6 +908,9 @@ async def tg_rm(remote_path: str) -> dict:
         if msg_ids:
             entity = await resolve_channel(client, cfg)
             await with_flood_retry(client.delete_messages, entity, msg_ids)
+        tpath = meta.get("thumb_path") or ""
+        if tpath:
+            Path(tpath).unlink(missing_ok=True)
         with closing(init_db()) as conn:
             conn.execute("DELETE FROM files WHERE remote_path = ?", (meta["remote_path"],))
             conn.commit()
@@ -448,6 +926,8 @@ async def tg_offload(
     encrypt: bool = True,
     keep_local: bool = False,
     archive_format: str = "zst",
+    tags: list[str] | str | None = None,
+    topic_id: int | None = None,
 ) -> dict:
     import zipfile as _zipfile
 
@@ -464,6 +944,9 @@ async def tg_offload(
     ext = "zip" if fmt == "zip" else ("tar.zst" if is_dir else "zst")
     remote_name = f"{base}.{ext}" + (".enc" if encrypt else "")
     remote_path = f"{remote_base}/{remote_name}"
+    norm_tags = _normalize_tags(tags)
+    thumb_path_str, media_meta = _generate_micro_thumb_and_meta(src, remote_path)
+    archive_entries: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="tg-offload-") as tmp:
         tmp_dir = Path(tmp)
@@ -481,6 +964,8 @@ async def tg_offload(
                             zf.write(item, arcname=rel)
                 else:
                     zf.write(src, arcname=base)
+            with _zipfile.ZipFile(packed, "r") as zf:
+                archive_entries = [n for n in zf.namelist() if not n.endswith("/")][:500]
         elif is_dir:
             raw_tar = tmp_dir / f"{base}.tar"
             subprocess.run(["tar", "-cf", str(raw_tar), "-C", str(src.parent), base], check=True)
@@ -498,15 +983,34 @@ async def tg_offload(
         client, cfg = await get_client()
         try:
             entity = await resolve_channel(client, cfg)
-            msg_ids, part_sizes = await upload_file_parts(client, entity, upload_src, remote_path)
+            resolved_topic = resolve_topic_id(remote_path, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
+            msg_ids, part_sizes = await upload_file_parts(client, entity, upload_src, remote_path, topic_id=resolved_topic)
         finally:
             await client.disconnect()
 
         now = datetime.now(timezone.utc).isoformat()
         with closing(init_db()) as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?, ?)",
-                (remote_path, msg_ids[0], json.dumps(msg_ids), json.dumps(part_sizes), plain_size, plain_sha, 1 if encrypt else 0, now),
+                """
+                INSERT OR REPLACE INTO files
+                (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, created_at)
+                VALUES (?, 'file', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    remote_path,
+                    msg_ids[0],
+                    json.dumps(msg_ids),
+                    json.dumps(part_sizes),
+                    plain_size,
+                    plain_sha,
+                    1 if encrypt else 0,
+                    json.dumps(norm_tags),
+                    resolved_topic,
+                    json.dumps(archive_entries),
+                    json.dumps(media_meta),
+                    thumb_path_str,
+                    now,
+                ),
             )
             conn.commit()
         _invalidate_stream_cache(remote_path)
@@ -523,6 +1027,9 @@ async def tg_offload(
             "encrypted": encrypt,
             "sha256": plain_sha,
             "packed_size": plain_size,
+            "tags": norm_tags,
+            "topic_id": resolved_topic,
+            "media_meta": media_meta,
             "created_at": now,
         }
         stub_path = Path(f"{src}.tgstub")
@@ -722,7 +1229,13 @@ class StreamingRuntime:
         await self.ensure_connected()
         async with self._lock:
             if self.server is None:
-                self.server = StreamingHTTPServer(self.cache, db_stat, host=self.host, port=self.port)
+                self.server = StreamingHTTPServer(
+                    self.cache,
+                    db_stat,
+                    host=self.host,
+                    port=self.port,
+                    thumb_resolver=_read_micro_thumb,
+                )
                 await self.server.start()
             return self.server
 
@@ -737,28 +1250,37 @@ class StreamingRuntime:
             self._msg_cache[msg_id] = msg
             return msg
 
-    async def _read_raw_span(self, msg_id: int, offset: int, length: int) -> bytes:
+    async def _download_slice(
+        self, msg_id: int, slice_off: int, slice_need: int, sem: asyncio.Semaphore | None = None
+    ) -> bytes:
         from telethon.errors import FileReferenceExpiredError
 
         client, _ = await self.ensure_connected()
-        aligned_off = offset & ~4095
-        skip = offset - aligned_off
-        need = skip + length
-        max_chunks = max(1, (need + (1024 * 1024) - 1) // (1024 * 1024)) + 1
+        slice_size = 1024 * 1024
+        max_chunks = max(1, (slice_need + slice_size - 1) // slice_size) + 1
 
         for attempt in range(MAX_FLOOD_RETRIES + 1):
             msg = await self._get_message(msg_id, force_refresh=(attempt > 0))
             buf = bytearray()
             try:
-                async for chunk in client.iter_download(
-                    msg.media, offset=aligned_off, limit=max_chunks, chunk_size=1024 * 1024
-                ):
-                    buf.extend(chunk)
-                    if len(buf) >= need:
-                        break
-                if len(buf) < need:
-                    raise EOFError(f"Short read from Telegram msg {msg_id}: got {len(buf)} < {need}")
-                return bytes(buf[skip : skip + length])
+                if sem is not None:
+                    async with sem:
+                        async for chunk in client.iter_download(
+                            msg.media, offset=slice_off, limit=max_chunks, chunk_size=slice_size
+                        ):
+                            buf.extend(chunk)
+                            if len(buf) >= slice_need:
+                                break
+                else:
+                    async for chunk in client.iter_download(
+                        msg.media, offset=slice_off, limit=max_chunks, chunk_size=slice_size
+                    ):
+                        buf.extend(chunk)
+                        if len(buf) >= slice_need:
+                            break
+                if len(buf) < slice_need:
+                    raise EOFError(f"Short read from Telegram msg {msg_id}: got {len(buf)} < {slice_need}")
+                return bytes(buf[:slice_need])
             except FileReferenceExpiredError:
                 if attempt >= MAX_FLOOD_RETRIES:
                     raise
@@ -769,6 +1291,27 @@ class StreamingRuntime:
                 wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
                 await asyncio.sleep(wait_sec)
         raise RuntimeError(f"Failed to read Telegram msg {msg_id}")
+
+    async def _read_raw_span(self, msg_id: int, offset: int, length: int) -> bytes:
+        aligned_off = offset & ~4095
+        skip = offset - aligned_off
+        need = skip + length
+        slice_size = 1024 * 1024
+
+        if need <= slice_size:
+            raw = await self._download_slice(msg_id, aligned_off, need)
+            return raw[skip : skip + length]
+
+        sem = asyncio.Semaphore(3)
+        tasks = []
+        pos = 0
+        while pos < need:
+            take = min(slice_size, need - pos)
+            tasks.append(self._download_slice(msg_id, aligned_off + pos, take, sem=sem))
+            pos += take
+        parts = await asyncio.gather(*tasks)
+        joined = b"".join(parts)
+        return joined[skip : skip + length]
 
     async def _fetch_chunk(self, remote_path: str, chunk_idx: int) -> bytes:
         meta = db_stat(remote_path)
@@ -834,18 +1377,63 @@ def get_stream_runtime(port: int = 8091) -> StreamingRuntime:
     return _STREAM_RUNTIME
 
 
-async def tg_stream_url(remote_path: str, port: int = 8091) -> dict:
+async def tg_stream_url(remote_path: str, port: int = 8091, open_player: bool = False) -> dict:
     meta = db_stat(remote_path)
     if meta["kind"] != "file":
         raise ValueError(f"Not a streamable file: {remote_path}")
     rt = get_stream_runtime(port=port)
     srv = await rt.ensure_server()
-    return {
-        "url": srv.stream_url(meta["remote_path"]),
+    base_name = meta["remote_path"].lower()
+    if base_name.endswith(".enc"):
+        base_name = base_name[:-4]
+    if base_name.endswith((".mp4", ".mkv", ".mov", ".zip")):
+        try:
+            rt.cache.preload_head_tail(meta["remote_path"], int(meta["size"]))
+        except Exception:
+            pass
+    url = srv.stream_url(meta["remote_path"])
+    out: dict = {
+        "url": url,
         "remote_path": meta["remote_path"],
         "size": int(meta["size"]),
         "encrypted": bool(meta.get("encrypted")),
     }
+    if meta.get("thumb_path"):
+        out["thumb_url"] = srv.thumb_url(meta["remote_path"])
+    raw_mm = meta.get("media_meta")
+    if isinstance(raw_mm, str) and raw_mm.strip() and raw_mm.strip() != "{}":
+        out["media_meta"] = json.loads(raw_mm)
+    if open_player:
+        rish_bin = shutil.which("rish")
+        if rish_bin:
+            cmd = f'am start -a android.intent.action.VIEW -d "{url}" -t "video/*"'
+            proc = await asyncio.to_thread(subprocess.run, [rish_bin, "-c", cmd], capture_output=True, text=True)
+            out["player_launched"] = proc.returncode == 0
+            if proc.returncode != 0:
+                out["player_error"] = proc.stderr.strip() or proc.stdout.strip()
+        else:
+            out["player_launched"] = False
+            out["player_error"] = "rish not found"
+    return out
+
+
+async def tg_preview(remote_path: str, port: int = 8091) -> dict:
+    meta = db_stat(remote_path)
+    out: dict = {
+        "remote_path": meta["remote_path"],
+        "size": int(meta.get("size") or 0),
+        "encrypted": bool(meta.get("encrypted")),
+        "tags": json.loads(meta.get("tags") or "[]"),
+        "topic_id": meta.get("topic_id"),
+        "media_meta": json.loads(meta.get("media_meta") or "{}"),
+        "archive_entries": json.loads(meta.get("archive_entries") or "[]"),
+        "has_thumb": bool(meta.get("thumb_path")),
+    }
+    if meta.get("thumb_path"):
+        rt = get_stream_runtime(port=port)
+        srv = await rt.ensure_server()
+        out["thumb_url"] = srv.thumb_url(meta["remote_path"])
+    return out
 
 
 async def tg_stream_list(remote_path: str) -> list[dict]:
@@ -869,15 +1457,17 @@ async def tg_stream_extract(remote_path: str, inner_path: str, dest_path: str) -
 TOOLS = [
     {"name": "tg_ls", "description": "List files and folders in TGFS Telegram workspace.", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}}}},
     {"name": "tg_stat", "description": "Get metadata for a remote path.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
-    {"name": "tg_search", "description": "Search indexed files in TGFS.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "tg_search", "description": "Full-text search (FTS5) across remote_path, tags, and zip archive_entries in TGFS.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "tg_tag", "description": "Attach or replace searchable tags on an indexed TGFS file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["remote_path", "tags"]}},
+    {"name": "tg_preview", "description": "Return micro-thumbnail URL, media metadata (ffprobe/Pillow), tags, topic_id, and archive entries without downloading the full file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_read", "description": "Download a remote file from Telegram to local disk.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "dest_path": {"type": "string"}}, "required": ["remote_path", "dest_path"]}},
-    {"name": "tg_write", "description": "Upload a local file directly to Telegram.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}}, "required": ["local_path", "remote_path"]}},
+    {"name": "tg_write", "description": "Upload a local file directly to Telegram.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path", "remote_path"]}},
     {"name": "tg_mkdir", "description": "Create a virtual folder in TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_rm", "description": "Delete a file from Telegram and TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
-    {"name": "tg_offload", "description": "Compress (zstd or seekable zip), AES-256-GCM encrypt, upload to Telegram, replace local file/folder with .tgstub pointer, and free phone storage.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_dir": {"type": "string", "default": "/vault"}, "encrypt": {"type": "boolean", "default": True}, "keep_local": {"type": "boolean", "default": False}, "archive_format": {"type": "string", "enum": ["zst", "zip"], "default": "zst"}}, "required": ["local_path"]}},
+    {"name": "tg_offload", "description": "Compress (zstd or seekable zip), AES-256-GCM encrypt, upload to Telegram, replace local file/folder with .tgstub pointer, and free phone storage.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_dir": {"type": "string", "default": "/vault"}, "encrypt": {"type": "boolean", "default": True}, "keep_local": {"type": "boolean", "default": False}, "archive_format": {"type": "string", "enum": ["zst", "zip"], "default": "zst"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path"]}},
     {"name": "tg_hydrate", "description": "Restore a .tgstub pointer back to local disk with SHA-256 verification and AES-256-GCM decryption.", "inputSchema": {"type": "object", "properties": {"stub_path": {"type": "string"}, "target_dir": {"type": "string"}}, "required": ["stub_path"]}},
     {"name": "tg_sync_index", "description": "Push (compress, encrypt, upload & pin) or pull (restore from latest pinned snapshot) the local tgfs.db index.", "inputSchema": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["push", "pull"], "default": "push"}}}},
-    {"name": "tg_stream_url", "description": "Start the live TGFS2 decrypting HTTP Range server (127.0.0.1:8091) on demand and return a token-protected stream URL for VLC/Chrome.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
+    {"name": "tg_stream_url", "description": "Start the live TGFS2 decrypting HTTP Range server (127.0.0.1:8091) on demand and return a token-protected stream URL for VLC/Chrome.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "open_player": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
     {"name": "tg_stream_list", "description": "List entries inside a remote .zip or .zip.enc archive using HTTP Range reads without downloading the whole file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_stream_extract", "description": "Extract a single file from a remote .zip or .zip.enc archive using Range reads without downloading the whole archive.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "inner_path": {"type": "string"}, "dest_path": {"type": "string"}}, "required": ["remote_path", "inner_path", "dest_path"]}},
 ]
@@ -900,7 +1490,7 @@ async def run_mcp():
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             try:
                 if method == "initialize":
-                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.3.0"}}}
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.4.0"}}}
                 elif method == "tools/list":
                     resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
                 elif method == "tools/call":
@@ -912,22 +1502,26 @@ async def run_mcp():
                         out = db_stat(a["remote_path"])
                     elif name == "tg_search":
                         out = db_search(a["query"])
+                    elif name == "tg_tag":
+                        out = tg_tag(a["remote_path"], a["tags"])
+                    elif name == "tg_preview":
+                        out = await tg_preview(a["remote_path"])
                     elif name == "tg_read":
                         out = await tg_read(a["remote_path"], a["dest_path"])
                     elif name == "tg_write":
-                        out = await tg_write(a["local_path"], a["remote_path"])
+                        out = await tg_write(a["local_path"], a["remote_path"], tags=a.get("tags"), topic_id=a.get("topic_id"))
                     elif name == "tg_mkdir":
                         out = db_mkdir(a["remote_path"])
                     elif name == "tg_rm":
                         out = await tg_rm(a["remote_path"])
                     elif name == "tg_offload":
-                        out = await tg_offload(a["local_path"], a.get("remote_dir", "/vault"), a.get("encrypt", True), a.get("keep_local", False), a.get("archive_format", "zst"))
+                        out = await tg_offload(a["local_path"], a.get("remote_dir", "/vault"), a.get("encrypt", True), a.get("keep_local", False), a.get("archive_format", "zst"), tags=a.get("tags"), topic_id=a.get("topic_id"))
                     elif name == "tg_hydrate":
                         out = await tg_hydrate(a["stub_path"], a.get("target_dir"))
                     elif name == "tg_sync_index":
                         out = await tg_sync_index(a.get("direction") or a.get("action") or "push")
                     elif name == "tg_stream_url":
-                        out = await tg_stream_url(a["remote_path"])
+                        out = await tg_stream_url(a["remote_path"], open_player=bool(a.get("open_player", False)))
                     elif name == "tg_stream_list":
                         out = await tg_stream_list(a["remote_path"])
                     elif name == "tg_stream_extract":
@@ -962,13 +1556,30 @@ async def cmd_serve(port: int = 8091) -> None:
         await rt.close()
 
 
+def _pop_opt_arg(args_list: list[str], opt: str) -> tuple[list[str], str | None]:
+    out: list[str] = []
+    val: str | None = None
+    i = 0
+    while i < len(args_list):
+        if args_list[i] == opt and i + 1 < len(args_list):
+            val = args_list[i + 1]
+            i += 2
+        elif args_list[i].startswith(opt + "="):
+            val = args_list[i].split("=", 1)[1]
+            i += 1
+        else:
+            out.append(args_list[i])
+            i += 1
+    return out, val
+
+
 def main():
     args = sys.argv[1:]
     if "--mcp" in args:
         asyncio.run(run_mcp())
         return
     if not args:
-        print("Usage: teledrive-mcp [--mcp | login | ls [prefix] | search <q> | offload <path> [--no-encrypt] [--keep] [--zip] | hydrate <stub> [dir] | rm <remote_path> | sync-push | sync-pull | serve [port] | stream-url <remote_path> | stream-list <remote_path> | stream-extract <remote_path> <inner_path> <dest_path>]")
+        print("Usage: teledrive-mcp [--mcp | login | ls [prefix] | search <q> | tag <remote_path> <t1,t2> | preview <remote_path> | offload <path> [--no-encrypt] [--keep] [--zip] [--tags a,b] [--topic ID] | hydrate <stub> [dir] | rm <remote_path> | sync-push | sync-pull | serve [port] | stream-url <remote_path> [--open] | stream-list <remote_path> | stream-extract <remote_path> <inner_path> <dest_path>]")
         return
     cmd, *rest = args
     if cmd == "login":
@@ -980,14 +1591,41 @@ def main():
             print("Usage: teledrive-mcp search <query>", file=sys.stderr)
             sys.exit(1)
         print(json.dumps(db_search(" ".join(rest)), indent=2))
+    elif cmd == "tag":
+        if len(rest) < 2:
+            print("Usage: teledrive-mcp tag <remote_path> <tag1,tag2,...>", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(tg_tag(rest[0], ",".join(rest[1:])), indent=2))
+    elif cmd == "preview":
+        if not rest:
+            print("Usage: teledrive-mcp preview <remote_path>", file=sys.stderr)
+            sys.exit(1)
+        async def _run_preview():
+            try:
+                print(json.dumps(await tg_preview(rest[0]), indent=2))
+            finally:
+                if _STREAM_RUNTIME is not None:
+                    await _STREAM_RUNTIME.close()
+        asyncio.run(_run_preview())
     elif cmd == "offload":
+        rest, tags_val = _pop_opt_arg(rest, "--tags")
+        rest, topic_val = _pop_opt_arg(rest, "--topic")
         flags = {a for a in rest if a.startswith("--")}
         unknown = flags - {"--no-encrypt", "--keep", "--zip"}
         pos = [a for a in rest if not a.startswith("--")]
         if unknown or not pos:
-            print("Usage: teledrive-mcp offload <path> [--no-encrypt] [--keep] [--zip]", file=sys.stderr)
+            print("Usage: teledrive-mcp offload <path> [--no-encrypt] [--keep] [--zip] [--tags a,b] [--topic ID]", file=sys.stderr)
             sys.exit(1)
-        out = asyncio.run(tg_offload(pos[0], encrypt="--no-encrypt" not in flags, keep_local="--keep" in flags, archive_format="zip" if "--zip" in flags else "zst"))
+        out = asyncio.run(
+            tg_offload(
+                pos[0],
+                encrypt="--no-encrypt" not in flags,
+                keep_local="--keep" in flags,
+                archive_format="zip" if "--zip" in flags else "zst",
+                tags=tags_val,
+                topic_id=int(topic_val) if topic_val is not None else None,
+            )
+        )
         print(json.dumps(out, indent=2))
     elif cmd == "hydrate":
         if not rest:
@@ -1008,12 +1646,14 @@ def main():
         port = int(rest[0]) if rest else 8091
         asyncio.run(cmd_serve(port))
     elif cmd == "stream-url":
-        if not rest:
-            print("Usage: teledrive-mcp stream-url <remote_path>", file=sys.stderr)
+        open_player = "--open" in rest
+        pos = [a for a in rest if not a.startswith("--")]
+        if not pos:
+            print("Usage: teledrive-mcp stream-url <remote_path> [--open]", file=sys.stderr)
             sys.exit(1)
         async def _serve_one():
             try:
-                info = await tg_stream_url(rest[0])
+                info = await tg_stream_url(pos[0], open_player=open_player)
                 print(json.dumps(info, indent=2), flush=True)
                 await asyncio.Event().wait()
             finally:
