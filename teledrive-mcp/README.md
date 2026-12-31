@@ -6,9 +6,10 @@ Zero-DB, Android ARM64-native Telegram-backed cloud workspace and MCP server (`s
 
 - **Zero-DB Remote Storage:** No external PostgreSQL or database server required. File metadata is indexed locally in SQLite (`$TGFS_DATA_DIR/tgfs.db`) and backed by a private Telegram channel via Telethon (`ghostdrive.session`).
 - **Android ARM64 Native:** Runs directly in the AGY/Termux Python environment with `OPENSSL_MODULES` configured via the `teledrive-mcp` launcher (`$PREFIX/bin/teledrive-mcp`) and native `zstd` / `tar` binaries.
-- **Compression & Encryption:** Compresses files (`.zst`) and directories (`.tar.zst`) with `zstd`, then encrypts with AES-256-GCM (streaming chunked encryption for large payloads / whole-file AEAD) using the 256-bit key in `.vault_key`.
-- **`.tgstub` Pointers:** `tg_offload` replaces local files or directories with a compact `<name>.tgstub` JSON pointer (`version`, `remote_path`, `msg_id`, `original_name`, `is_dir`, `encrypted`, `sha256`, `packed_size`, `created_at`) to reclaim local storage. `tg_hydrate` downloads, decrypts, verifies SHA-256, and extracts the original file or directory.
-- **Index Sync (`tg_sync_index`):** Synchronizes the local `tgfs.db` index with the Telegram channel (`sync-push` / `sync-pull`) for backup or multi-device recovery.
+- **Compression & Streaming Encryption (`TGFS2`):** Compresses files (`.zst`) and directories (`.tar.zst`) with `zstd`, then encrypts in 4 MiB streaming AES-256-GCM chunks (`TGFS2` header, `O(1)` RAM, with legacy v1 read fallback) using the 256-bit key in `.vault_key`.
+- **Multi-Part Splitting (`>1.8 GiB`):** Files larger than `1.8 GiB` (`PART_MAX_BYTES`) are automatically split into parts on upload and reassembled atomically on download (`msg_ids`).
+- **`.tgstub` Pointers:** `tg_offload` replaces local files or directories with a compact `<name>.tgstub` JSON pointer (`version`, `remote_path`, `msg_id`, `msg_ids`, `original_name`, `is_dir`, `encrypted`, `sha256`, `packed_size`, `created_at`) to reclaim local storage. `tg_hydrate` downloads, decrypts, verifies SHA-256, and safely extracts the original file or directory.
+- **Index Sync (`tg_sync_index`):** Compresses, encrypts, uploads, and pins `tgfs.db` to the Telegram channel (`sync-push` / `sync-pull`) for backup or multi-device recovery.
 
 ---
 
@@ -31,7 +32,7 @@ teledrive-mcp --mcp
 | `tg_rm` | Delete a file from the Telegram channel and TGFS index. | `remote_path` | — |
 | `tg_offload` | Compress (`zstd`), AES-256-GCM encrypt, upload to Telegram, write `.tgstub`, and remove local copy. | `local_path` | `remote_dir` (`"/vault"`), `encrypt` (`true`), `keep_local` (`false`) |
 | `tg_hydrate` | Restore a `.tgstub` pointer to local disk with decryption and SHA-256 verification. | `stub_path` | `target_dir` (defaults to stub's parent dir) |
-| `tg_sync_index` | Push or pull the local `tgfs.db` index to/from the Telegram channel. | — | Sync direction / options |
+| `tg_sync_index` | Push or pull the local `tgfs.db` index to/from the Telegram channel. | — | `direction` (`"push"` \| `"pull"`, default `"push"`) |
 
 ---
 

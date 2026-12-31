@@ -15,7 +15,9 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +34,7 @@ VAULT_KEY_PATH = Path(os.environ.get("TGFS_VAULT_KEY", Path.home() / ".gemini/co
 
 MAGIC_V2 = b"TGFS2"
 CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB streaming chunks (O(1) RAM)
+MAX_V1_FALLBACK_BYTES = 64 * 1024 * 1024  # Guard against OOM on corrupted TGFS2 headers
 PART_MAX_BYTES = 1800 * 1024 * 1024  # 1.8 GiB Telegram split threshold
 SNAPSHOT_CAPTION = "tgfs-index-snapshot"
 MAX_FLOOD_WAIT_SECONDS = 300
@@ -39,7 +42,8 @@ MAX_FLOOD_RETRIES = 5
 
 
 def _zstd_bin() -> str:
-    return shutil.which("zstd") or "/data/user/0/com.agy/files/usr/bin/zstd"
+    prefix_zstd = Path(os.environ.get("PREFIX", "/data/user/0/com.agy/files/usr")) / "bin/zstd"
+    return shutil.which("zstd") or str(prefix_zstd)
 
 
 async def with_flood_retry(
@@ -73,14 +77,19 @@ def get_vault_key() -> bytes:
         return bytes.fromhex(VAULT_KEY_PATH.read_text().strip())
     VAULT_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
-    VAULT_KEY_PATH.write_text(key.hex() + "\n")
-    os.chmod(VAULT_KEY_PATH, 0o600)
+    fd = os.open(VAULT_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (key.hex() + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
     return key
 
 
 def init_db() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
+    if DB_PATH.exists():
+        os.chmod(DB_PATH, 0o600)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """
@@ -146,9 +155,12 @@ def encrypt_file(in_path: Path, out_path: Path) -> None:
 
 
 def decrypt_file(in_path: Path, out_path: Path) -> None:
-    """Streaming chunked AES-256-GCM decryption (TGFS2) with v1 single-blob fallback."""
+    """Streaming chunked AES-256-GCM decryption (TGFS2) with bounded v1 fallback."""
     key = get_vault_key()
     aes = AESGCM(key)
+    file_size = in_path.stat().st_size
+    if file_size == 0:
+        raise ValueError("Empty or truncated encrypted file")
     with in_path.open("rb") as fin:
         header = fin.read(len(MAGIC_V2))
         if header == MAGIC_V2:
@@ -164,6 +176,8 @@ def decrypt_file(in_path: Path, out_path: Path) -> None:
                     if len(len_bytes) != 4:
                         raise ValueError(f"Truncated chunk length at chunk {chunk_index}")
                     (ct_len,) = struct.unpack(">I", len_bytes)
+                    if ct_len < 16 or ct_len > CHUNK_SIZE + 16:
+                        raise ValueError(f"Invalid chunk length {ct_len} at chunk {chunk_index}")
                     ct = fin.read(ct_len)
                     if len(ct) != ct_len:
                         raise ValueError(f"Truncated chunk payload at chunk {chunk_index}")
@@ -172,9 +186,13 @@ def decrypt_file(in_path: Path, out_path: Path) -> None:
                     chunk_index += 1
             return
 
+        if file_size > MAX_V1_FALLBACK_BYTES:
+            raise ValueError("Invalid TGFS2 header on large encrypted file")
         # Backward compatibility for v1 files (no TGFS2 header)
         fin.seek(0)
         raw = fin.read()
+    if len(raw) < 28:
+        raise ValueError("Truncated v1 encrypted payload")
     nonce, ct = raw[:12], raw[12:]
     out_path.write_bytes(aes.decrypt(nonce, ct, None))
 
@@ -183,10 +201,14 @@ async def get_client() -> tuple[TelegramClient, dict]:
     cfg = load_config()
     client = TelegramClient(str(SESSION_PATH), int(cfg["api_id"]), cfg["api_hash"])
     await client.connect()
-    if not await client.is_user_authorized():
-        raise RuntimeError(
-            "Telegram session not authorized yet. Run `teledrive-mcp login` in terminal once to sign in."
-        )
+    try:
+        if not await client.is_user_authorized():
+            raise RuntimeError(
+                "Telegram session not authorized yet. Run `teledrive-mcp login` in terminal once to sign in."
+            )
+    except Exception:
+        await client.disconnect()
+        raise
     return client, cfg
 
 
@@ -196,6 +218,7 @@ async def resolve_channel(client: TelegramClient, cfg: dict):
     if not cfg.get("channel_id"):
         cfg["channel_id"] = entity.id
         CONF_PATH.write_text(json.dumps(cfg, indent=2) + "\n")
+        os.chmod(CONF_PATH, 0o600)
     return entity
 
 
@@ -203,61 +226,69 @@ async def cmd_login():
     cfg = load_config()
     client = TelegramClient(str(SESSION_PATH), int(cfg["api_id"]), cfg["api_hash"])
     await client.connect()
-    if not await client.is_user_authorized():
-        phone = input("Enter Telegram phone (with country code, e.g. +91...): ").strip()
-        await client.send_code_request(phone)
-        code = input("Enter OTP code: ").strip()
-        try:
-            await client.sign_in(phone, code)
-        except SessionPasswordNeededError:
-            pw = input("Enter 2FA password: ").strip()
-            await client.sign_in(password=pw)
-    entity = await resolve_channel(client, cfg)
-    me = await client.get_me()
-    print(json.dumps({"logged_in_as": me.username or me.first_name, "channel_id": entity.id}, indent=2))
-    await client.disconnect()
+    try:
+        if not await client.is_user_authorized():
+            phone = input("Enter Telegram phone (with country code, e.g. +91...): ").strip()
+            await client.send_code_request(phone)
+            code = input("Enter OTP code: ").strip()
+            try:
+                await client.sign_in(phone, code)
+            except SessionPasswordNeededError:
+                pw = input("Enter 2FA password: ").strip()
+                await client.sign_in(password=pw)
+        entity = await resolve_channel(client, cfg)
+        me = await client.get_me()
+        print(json.dumps({"logged_in_as": me.username or me.first_name, "channel_id": entity.id}, indent=2))
+    finally:
+        await client.disconnect()
+
+
+def _escape_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def db_ls(prefix: str = "/") -> list[dict]:
-    conn = init_db()
     norm = "/" + prefix.strip("/")
-    if norm == "/":
-        rows = conn.execute("SELECT * FROM files ORDER BY remote_path").fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT * FROM files WHERE remote_path = ? OR remote_path LIKE ? ORDER BY remote_path",
-            (norm, norm + "/%"),
-        ).fetchall()
+    with closing(init_db()) as conn:
+        if norm == "/":
+            rows = conn.execute("SELECT * FROM files ORDER BY remote_path").fetchall()
+        else:
+            escaped = _escape_like(norm) + "/%"
+            rows = conn.execute(
+                "SELECT * FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\' ORDER BY remote_path",
+                (norm, escaped),
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
 def db_stat(remote_path: str) -> dict:
-    conn = init_db()
     norm = "/" + remote_path.strip("/")
-    row = conn.execute("SELECT * FROM files WHERE remote_path = ?", (norm,)).fetchone()
+    with closing(init_db()) as conn:
+        row = conn.execute("SELECT * FROM files WHERE remote_path = ?", (norm,)).fetchone()
     if not row:
         raise FileNotFoundError(f"Not found in index: {norm}")
     return dict(row)
 
 
 def db_search(query: str) -> list[dict]:
-    conn = init_db()
-    rows = conn.execute(
-        "SELECT * FROM files WHERE remote_path LIKE ? ORDER BY remote_path LIMIT 50",
-        (f"%{query}%",),
-    ).fetchall()
+    escaped = f"%{_escape_like(query)}%"
+    with closing(init_db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM files WHERE remote_path LIKE ? ESCAPE '\\' ORDER BY remote_path LIMIT 50",
+            (escaped,),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
 def db_mkdir(remote_path: str) -> dict:
-    conn = init_db()
     norm = "/" + remote_path.strip("/")
     now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        "INSERT OR IGNORE INTO files (remote_path, kind, msg_id, size, sha256, encrypted, created_at) VALUES (?, 'folder', NULL, 0, '', 0, ?)",
-        (norm, now),
-    )
-    conn.commit()
+    with closing(init_db()) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO files (remote_path, kind, msg_id, size, sha256, encrypted, created_at) VALUES (?, 'folder', NULL, 0, '', 0, ?)",
+            (norm, now),
+        )
+        conn.commit()
     return {"created": norm}
 
 
@@ -272,30 +303,40 @@ async def upload_file_parts(client: TelegramClient, entity, src: Path, remote_pa
 
     total_parts = (file_size + PART_MAX_BYTES - 1) // PART_MAX_BYTES
     msg_ids: list[int] = []
-    with tempfile.TemporaryDirectory(prefix="tg-parts-") as tmp:
-        tmp_dir = Path(tmp)
-        with src.open("rb") as fin:
-            for part_idx in range(total_parts):
-                part_path = tmp_dir / f"{src.name}.part{part_idx + 1:03d}"
-                remaining = PART_MAX_BYTES
-                with part_path.open("wb") as fout:
-                    while remaining > 0:
-                        buf = fin.read(min(CHUNK_SIZE, remaining))
-                        if not buf:
-                            break
-                        fout.write(buf)
-                        remaining -= len(buf)
-                caption = f"tgfs:{remote_path} [part {part_idx + 1}/{total_parts}]"
-                msg = await with_flood_retry(
-                    client.send_file, entity, str(part_path), caption=caption, force_document=True
-                )
-                part_path.unlink(missing_ok=True)
-                msg_ids.append(msg.id)
+    try:
+        with tempfile.TemporaryDirectory(prefix="tg-parts-") as tmp:
+            tmp_dir = Path(tmp)
+            with src.open("rb") as fin:
+                for part_idx in range(total_parts):
+                    part_path = tmp_dir / f"{src.name}.part{part_idx + 1:03d}"
+                    remaining = PART_MAX_BYTES
+                    with part_path.open("wb") as fout:
+                        while remaining > 0:
+                            buf = fin.read(min(CHUNK_SIZE, remaining))
+                            if not buf:
+                                break
+                            fout.write(buf)
+                            remaining -= len(buf)
+                    caption = f"tgfs:{remote_path} [part {part_idx + 1}/{total_parts}]"
+                    msg = await with_flood_retry(
+                        client.send_file, entity, str(part_path), caption=caption, force_document=True
+                    )
+                    part_path.unlink(missing_ok=True)
+                    msg_ids.append(msg.id)
+    except Exception:
+        if msg_ids:
+            try:
+                await with_flood_retry(client.delete_messages, entity, msg_ids)
+            except Exception:
+                pass
+        raise
     return msg_ids
 
 
 async def download_file_parts(client: TelegramClient, entity, msg_ids: list[int], dest: Path) -> None:
-    """Download one or more Telegram message parts and assemble them into dest."""
+    """Download one or more Telegram message parts and assemble them atomically into dest."""
+    if not msg_ids:
+        raise ValueError("No Telegram message IDs provided for download")
     dest.parent.mkdir(parents=True, exist_ok=True)
     if len(msg_ids) == 1:
         msg = await with_flood_retry(client.get_messages, entity, ids=int(msg_ids[0]))
@@ -304,9 +345,10 @@ async def download_file_parts(client: TelegramClient, entity, msg_ids: list[int]
         await with_flood_retry(client.download_media, msg, file=str(dest))
         return
 
-    with tempfile.TemporaryDirectory(prefix="tg-dlparts-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tg-dlparts-", dir=str(dest.parent)) as tmp:
         tmp_dir = Path(tmp)
-        with dest.open("wb") as fout:
+        assembled = tmp_dir / "assembled.tmp"
+        with assembled.open("wb") as fout:
             for idx, mid in enumerate(msg_ids):
                 msg = await with_flood_retry(client.get_messages, entity, ids=int(mid))
                 if not msg or not msg.media:
@@ -322,6 +364,7 @@ async def download_file_parts(client: TelegramClient, entity, msg_ids: list[int]
                             break
                         fout.write(buf)
                 part_path.unlink(missing_ok=True)
+        os.replace(assembled, dest)
 
 
 async def tg_write(local_path: str, remote_path: str) -> dict:
@@ -336,12 +379,12 @@ async def tg_write(local_path: str, remote_path: str) -> dict:
         sha = sha256_file(src)
         size = src.stat().st_size
         now = datetime.now(timezone.utc).isoformat()
-        conn = init_db()
-        conn.execute(
-            "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, 0, ?)",
-            (norm, msg_ids[0], json.dumps(msg_ids), size, sha, now),
-        )
-        conn.commit()
+        with closing(init_db()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, 0, ?)",
+                (norm, msg_ids[0], json.dumps(msg_ids), size, sha, now),
+            )
+            conn.commit()
         return {"remote_path": norm, "msg_id": msg_ids[0], "msg_ids": msg_ids, "size": size, "sha256": sha}
     finally:
         await client.disconnect()
@@ -370,9 +413,9 @@ async def tg_rm(remote_path: str) -> dict:
         if msg_ids:
             entity = await resolve_channel(client, cfg)
             await with_flood_retry(client.delete_messages, entity, msg_ids)
-        conn = init_db()
-        conn.execute("DELETE FROM files WHERE remote_path = ?", (meta["remote_path"],))
-        conn.commit()
+        with closing(init_db()) as conn:
+            conn.execute("DELETE FROM files WHERE remote_path = ?", (meta["remote_path"],))
+            conn.commit()
         return {"deleted": meta["remote_path"], "msg_id": meta["msg_id"], "msg_ids": msg_ids}
     finally:
         await client.disconnect()
@@ -415,12 +458,12 @@ async def tg_offload(local_path: str, remote_dir: str = "/vault", encrypt: bool 
             await client.disconnect()
 
         now = datetime.now(timezone.utc).isoformat()
-        conn = init_db()
-        conn.execute(
-            "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?)",
-            (remote_path, msg_ids[0], json.dumps(msg_ids), plain_size, plain_sha, 1 if encrypt else 0, now),
-        )
-        conn.commit()
+        with closing(init_db()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?)",
+                (remote_path, msg_ids[0], json.dumps(msg_ids), plain_size, plain_sha, 1 if encrypt else 0, now),
+            )
+            conn.commit()
 
         stub = {
             "version": 2 if len(msg_ids) > 1 else 1,
@@ -446,11 +489,18 @@ async def tg_offload(local_path: str, remote_dir: str = "/vault", encrypt: bool 
         return {"stub_path": str(stub_path), "stub": stub}
 
 
+def _safe_filename(name: str, label: str = "original_name") -> str:
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        raise ValueError(f"Unsafe {label}: {name!r}")
+    return name
+
+
 async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
     stub_file = Path(stub_path).resolve()
     if not stub_file.is_file():
         raise FileNotFoundError(f"Stub not found: {stub_file}")
     stub = json.loads(stub_file.read_text())
+    safe_name = _safe_filename(stub.get("original_name", ""), "original_name")
     msg_ids = _parse_msg_ids(stub)
     if not msg_ids:
         raise ValueError(f"Stub has no Telegram message IDs: {stub_file}")
@@ -459,7 +509,8 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
 
     with tempfile.TemporaryDirectory(prefix="tg-hydrate-") as tmp:
         tmp_dir = Path(tmp)
-        dl_path = tmp_dir / Path(stub["remote_path"]).name
+        remote_leaf = Path(stub.get("remote_path") or "").name or "payload.bin"
+        dl_path = tmp_dir / remote_leaf
 
         client, cfg = await get_client()
         try:
@@ -481,12 +532,13 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         if stub.get("is_dir"):
             raw_tar = tmp_dir / "restored.tar"
             subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(raw_tar)], check=True)
-            subprocess.run(["tar", "-xf", str(raw_tar), "-C", str(dest_base)], check=True)
+            with tarfile.open(raw_tar, "r:") as tf:
+                tf.extractall(path=dest_base, filter="data")
         else:
-            out_file = dest_base / stub["original_name"]
+            out_file = dest_base / safe_name
             subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(out_file)], check=True)
 
-        return {"restored_to": str(dest_base / stub["original_name"]), "sha256_verified": True}
+        return {"restored_to": str(dest_base / safe_name), "sha256_verified": True}
 
 
 async def tg_sync_index(direction: str = "push") -> dict:
@@ -606,9 +658,11 @@ async def run_mcp():
             msg = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(msg, dict):
+            continue
         req_id = msg.get("id")
         method = msg.get("method")
-        params = msg.get("params") or {}
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         try:
             if method == "initialize":
                 resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.2.0"}}}
@@ -648,6 +702,8 @@ async def run_mcp():
             if req_id is None:
                 continue
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True}}
+        if req_id is None:
+            continue
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 
@@ -666,14 +722,29 @@ def main():
     elif cmd == "ls":
         print(json.dumps(db_ls(rest[0] if rest else "/"), indent=2))
     elif cmd == "search":
+        if not rest:
+            print("Usage: teledrive-mcp search <query>", file=sys.stderr)
+            sys.exit(1)
         print(json.dumps(db_search(" ".join(rest)), indent=2))
     elif cmd == "offload":
-        out = asyncio.run(tg_offload(rest[0], encrypt="--no-encrypt" not in rest, keep_local="--keep" in rest))
+        flags = {a for a in rest if a.startswith("--")}
+        unknown = flags - {"--no-encrypt", "--keep"}
+        pos = [a for a in rest if not a.startswith("--")]
+        if unknown or not pos:
+            print("Usage: teledrive-mcp offload <path> [--no-encrypt] [--keep]", file=sys.stderr)
+            sys.exit(1)
+        out = asyncio.run(tg_offload(pos[0], encrypt="--no-encrypt" not in flags, keep_local="--keep" in flags))
         print(json.dumps(out, indent=2))
     elif cmd == "hydrate":
+        if not rest:
+            print("Usage: teledrive-mcp hydrate <stub> [target_dir]", file=sys.stderr)
+            sys.exit(1)
         out = asyncio.run(tg_hydrate(rest[0], rest[1] if len(rest) > 1 else None))
         print(json.dumps(out, indent=2))
     elif cmd == "rm":
+        if not rest:
+            print("Usage: teledrive-mcp rm <remote_path>", file=sys.stderr)
+            sys.exit(1)
         print(json.dumps(asyncio.run(tg_rm(rest[0])), indent=2))
     elif cmd == "sync-push":
         print(json.dumps(asyncio.run(tg_sync_index("push")), indent=2))
