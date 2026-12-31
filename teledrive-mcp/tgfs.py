@@ -99,10 +99,11 @@ def get_vault_key() -> bytes:
 
 def init_db() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     if DB_PATH.exists():
         os.chmod(DB_PATH, 0o600)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(
@@ -500,13 +501,13 @@ async def _send_document(client: TelegramClient, entity, file_obj, caption: str,
 
 
 async def _upload_big_file_parallel(client: TelegramClient, entity, src: Path, caption: str, remote_key: str, topic_id: int | None = None):
-    """Upload a file >10 MiB in parallel 512 KiB MTProto parts with SQLite resume state."""
+    """Upload a file >10 MiB in parallel 512 KiB MTProto parts with O(1) RAM and SQLite resume state."""
     from telethon.tl.functions.upload import SaveBigFilePartRequest
     from telethon.tl.types import InputFileBig
 
     file_size = src.stat().st_size
     total_parts = (file_size + UPLOAD_PART_SIZE - 1) // UPLOAD_PART_SIZE
-    upload_key = hashlib.sha256(f"{remote_key}:{file_size}:{src.stat().st_mtime_ns}".encode()).hexdigest()
+    upload_key = hashlib.sha256(f"{remote_key}:{file_size}".encode()).hexdigest()
 
     completed: set[int] = set()
     file_id: int | None = None
@@ -524,56 +525,69 @@ async def _upload_big_file_parallel(client: TelegramClient, entity, src: Path, c
             )
             conn.commit()
 
-    max_workers = 4
-    sem = asyncio.Semaphore(max_workers)
-    state_lock = asyncio.Lock()
-    dirty_count = 0
-
     def _read_part(idx: int) -> bytes:
         with src.open("rb") as f:
             f.seek(idx * UPLOAD_PART_SIZE)
             return f.read(UPLOAD_PART_SIZE)
 
-    async def _upload_one(part_idx: int) -> None:
-        nonlocal dirty_count, max_workers, sem
-        chunk = await asyncio.to_thread(_read_part, part_idx)
-        for attempt in range(MAX_FLOOD_RETRIES + 1):
-            async with sem:
-                try:
-                    ok = await client(
-                        SaveBigFilePartRequest(
-                            file_id=file_id,
-                            file_part=part_idx,
-                            file_total_parts=total_parts,
-                            bytes=chunk,
-                        )
-                    )
-                    if not ok:
-                        raise RuntimeError(f"SaveBigFilePartRequest returned False for part {part_idx}")
-                    break
-                except FloodWaitError as exc:
-                    if attempt >= MAX_FLOOD_RETRIES:
-                        raise RuntimeError(f"Telegram FloodWaitError exceeded retries (wait={exc.seconds}s)") from exc
-                    wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
-                    if max_workers > 1:
-                        max_workers = max(1, max_workers // 2)
-                        sem = asyncio.Semaphore(max_workers)
-                    await asyncio.sleep(wait_sec)
-        async with state_lock:
-            completed.add(part_idx)
-            dirty_count += 1
-            if dirty_count >= 8 or len(completed) == total_parts:
-                dirty_count = 0
-                with closing(init_db()) as conn:
-                    conn.execute(
-                        "UPDATE upload_state SET completed_parts = ?, updated_at = ? WHERE upload_key = ?",
-                        (json.dumps(sorted(completed)), datetime.now(timezone.utc).isoformat(), upload_key),
-                    )
-                    conn.commit()
-
     pending = [i for i in range(total_parts) if i not in completed]
     if pending:
-        await asyncio.gather(*(_upload_one(i) for i in pending))
+        queue: asyncio.Queue[int] = asyncio.Queue()
+        for idx in pending:
+            queue.put_nowait(idx)
+
+        worker_cap = min(4, len(pending))
+        pause_until = 0.0
+        state_lock = asyncio.Lock()
+        dirty_count = 0
+
+        async def _worker(worker_id: int) -> None:
+            nonlocal worker_cap, pause_until, dirty_count
+            loop = asyncio.get_running_loop()
+            while worker_id < worker_cap:
+                try:
+                    part_idx = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    chunk = await asyncio.to_thread(_read_part, part_idx)
+                    for attempt in range(MAX_FLOOD_RETRIES + 1):
+                        delay = pause_until - loop.time()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        try:
+                            ok = await client(
+                                SaveBigFilePartRequest(
+                                    file_id=file_id,
+                                    file_part=part_idx,
+                                    file_total_parts=total_parts,
+                                    bytes=chunk,
+                                )
+                            )
+                            if not ok:
+                                raise RuntimeError(f"SaveBigFilePartRequest returned False for part {part_idx}")
+                            break
+                        except FloodWaitError as exc:
+                            if attempt >= MAX_FLOOD_RETRIES:
+                                raise RuntimeError(f"Telegram FloodWaitError exceeded retries (wait={exc.seconds}s)") from exc
+                            wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
+                            worker_cap = max(1, worker_cap // 2)
+                            pause_until = max(pause_until, loop.time() + wait_sec)
+                    async with state_lock:
+                        completed.add(part_idx)
+                        dirty_count += 1
+                        if dirty_count >= 4 or len(completed) == total_parts:
+                            dirty_count = 0
+                            with closing(init_db()) as conn:
+                                conn.execute(
+                                    "UPDATE upload_state SET completed_parts = ?, updated_at = ? WHERE upload_key = ?",
+                                    (json.dumps(sorted(completed)), datetime.now(timezone.utc).isoformat(), upload_key),
+                                )
+                                conn.commit()
+                finally:
+                    queue.task_done()
+
+        await asyncio.gather(*(_worker(wid) for wid in range(worker_cap)))
 
     input_file = InputFileBig(id=file_id, parts=total_parts, name=src.name)
     msg = await _send_document(client, entity, input_file, caption, topic_id=topic_id)
@@ -774,7 +788,10 @@ def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, di
                     probe = json.loads(proc.stdout)
                     fmt_info = probe.get("format") or {}
                     if fmt_info.get("duration") is not None:
-                        meta["duration"] = round(float(fmt_info["duration"]), 2)
+                        try:
+                            meta["duration"] = round(float(fmt_info["duration"]), 2)
+                        except (TypeError, ValueError):
+                            pass
                     for st in probe.get("streams") or []:
                         if st.get("codec_type") == "video" and "video_codec" not in meta:
                             meta["video_codec"] = st.get("codec_name")
@@ -944,7 +961,7 @@ async def tg_offload(
     remote_base = "/" + remote_dir.strip("/")
     ext = "zip" if fmt == "zip" else ("tar.zst" if is_dir else "zst")
     remote_name = f"{base}.{ext}" + (".enc" if encrypt else "")
-    remote_path = f"{remote_base}/{remote_name}"
+    remote_path = f"/{remote_name}" if remote_base == "/" else f"{remote_base}/{remote_name}"
     norm_tags = _normalize_tags(tags)
     thumb_path_str, media_meta = _generate_micro_thumb_and_meta(src, remote_path)
     archive_entries: list[str] = []
@@ -1183,6 +1200,8 @@ async def tg_sync_index(direction: str = "push") -> dict:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
             tmp_target = DB_PATH.with_suffix(".db.tmp")
             shutil.copy2(db_restored, tmp_target)
+            for suffix in ("-wal", "-shm"):
+                DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
             os.replace(tmp_target, DB_PATH)
     finally:
         await client.disconnect()
@@ -1358,6 +1377,7 @@ class StreamingRuntime:
         return bytes(raw)
 
     async def close(self) -> None:
+        global _STREAM_RUNTIME, _STREAM_RUNTIME_LOOP
         if self.server is not None:
             await self.server.stop()
             self.server = None
@@ -1366,15 +1386,24 @@ class StreamingRuntime:
         if self.client is not None:
             await self.client.disconnect()
             self.client = None
+        if _STREAM_RUNTIME is self:
+            _STREAM_RUNTIME = None
+            _STREAM_RUNTIME_LOOP = None
 
 
 _STREAM_RUNTIME: StreamingRuntime | None = None
+_STREAM_RUNTIME_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def get_stream_runtime(port: int = 8091) -> StreamingRuntime:
-    global _STREAM_RUNTIME
-    if _STREAM_RUNTIME is None:
+    global _STREAM_RUNTIME, _STREAM_RUNTIME_LOOP
+    try:
+        cur_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        cur_loop = None
+    if _STREAM_RUNTIME is None or (cur_loop is not None and _STREAM_RUNTIME_LOOP is not cur_loop):
         _STREAM_RUNTIME = StreamingRuntime(port=port)
+        _STREAM_RUNTIME_LOOP = cur_loop
     return _STREAM_RUNTIME
 
 

@@ -269,7 +269,7 @@ class RangeStreamIO(io.RawIOBase):
             self._cache.read_range(self._file_key, self._pos, end, self._size),
             self._loop,
         )
-        data = fut.result(timeout=60.0)
+        data = fut.result(timeout=310.0)
         self._pos += len(data)
         return data
 
@@ -454,6 +454,7 @@ class StreamingHTTPServer:
             resp_headers.append("Connection: close\r\n\r\n")
             writer.write("".join(resp_headers).encode("ascii"))
             await writer.drain()
+            headers_sent = True
 
             if method == "HEAD" or content_len == 0:
                 return
@@ -471,15 +472,17 @@ class StreamingHTTPServer:
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         except FileNotFoundError:
-            try:
-                await self._send_error(writer, 404, "Not Found")
-            except Exception:
-                pass
+            if not locals().get("headers_sent", False):
+                try:
+                    await self._send_error(writer, 404, "Not Found")
+                except Exception:
+                    pass
         except Exception as exc:
-            try:
-                await self._send_error(writer, 500, "Internal Server Error", body_text=f"Internal Server Error: {exc}")
-            except Exception:
-                pass
+            if not locals().get("headers_sent", False):
+                try:
+                    await self._send_error(writer, 500, "Internal Server Error", body_text=f"Internal Server Error: {exc}")
+                except Exception:
+                    pass
         finally:
             try:
                 writer.close()

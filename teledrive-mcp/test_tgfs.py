@@ -638,6 +638,34 @@ class TestTelegramAndroidUpgrades(BaseTGFSTestCase):
         self.assertTrue(dec_webp.startswith(b"RIFF"))
         self.assertIn(b"WEBP", dec_webp[:16])
 
+    def test_root_remote_dir_and_stream_runtime_loop_reset(self) -> None:
+        from unittest import mock
+
+        sample = self.tmp_dir / "rootfile.txt"
+        sample.write_text("root dir test")
+        fake = FakeTelegramClient()
+
+        async def _fake_get_client():
+            return fake, {"channel_id": 12345}
+
+        async def _fake_resolve(client, cfg):
+            return 12345
+
+        with mock.patch.object(tgfs, "get_client", side_effect=_fake_get_client), mock.patch.object(
+            tgfs, "resolve_channel", side_effect=_fake_resolve
+        ):
+            res = asyncio.run(tgfs.tg_offload(str(sample), remote_dir="/"))
+        self.assertEqual(res["stub"]["remote_path"], "/rootfile.txt.zst.enc")
+        self.assertEqual(tgfs.db_stat("/rootfile.txt.zst.enc")["remote_path"], "/rootfile.txt.zst.enc")
+
+        async def _check_rt():
+            rt = tgfs.get_stream_runtime(port=0)
+            await rt.close()
+            self.assertIsNone(tgfs._STREAM_RUNTIME)
+
+        asyncio.run(_check_rt())
+        asyncio.run(_check_rt())
+
 
 if __name__ == "__main__":
     unittest.main()
