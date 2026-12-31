@@ -535,7 +535,7 @@ async def _upload_big_file_parallel(client: TelegramClient, entity, src: Path, c
             return f.read(UPLOAD_PART_SIZE)
 
     async def _upload_one(part_idx: int) -> None:
-        nonlocal dirty_count, sem
+        nonlocal dirty_count, max_workers, sem
         chunk = await asyncio.to_thread(_read_part, part_idx)
         for attempt in range(MAX_FLOOD_RETRIES + 1):
             async with sem:
@@ -556,7 +556,8 @@ async def _upload_big_file_parallel(client: TelegramClient, entity, src: Path, c
                         raise RuntimeError(f"Telegram FloodWaitError exceeded retries (wait={exc.seconds}s)") from exc
                     wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
                     if max_workers > 1:
-                        sem = asyncio.Semaphore(max(1, max_workers // 2))
+                        max_workers = max(1, max_workers // 2)
+                        sem = asyncio.Semaphore(max_workers)
                     await asyncio.sleep(wait_sec)
         async with state_lock:
             completed.add(part_idx)
