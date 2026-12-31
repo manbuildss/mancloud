@@ -242,10 +242,13 @@ async def tg_offload(local_path: str, remote_dir: str = "/vault", encrypt: bool 
     with tempfile.TemporaryDirectory(prefix="tg-offload-") as tmp:
         tmp_dir = Path(tmp)
         packed = tmp_dir / f"{base}.{ext}"
+        zstd_bin = shutil.which("zstd") or "/data/user/0/com.agy/files/usr/bin/zstd"
         if is_dir:
-            subprocess.run(["tar", "--zstd", "-cf", str(packed), "-C", str(src.parent), base], check=True)
+            raw_tar = tmp_dir / f"{base}.tar"
+            subprocess.run(["tar", "-cf", str(raw_tar), "-C", str(src.parent), base], check=True)
+            subprocess.run([zstd_bin, "-q", "-f", str(raw_tar), "-o", str(packed)], check=True)
         else:
-            subprocess.run(["zstd", "-q", "-f", str(src), "-o", str(packed)], check=True)
+            subprocess.run([zstd_bin, "-q", "-f", str(src), "-o", str(packed)], check=True)
 
         plain_sha = sha256_file(packed)
         plain_size = packed.stat().st_size
@@ -323,11 +326,14 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         if actual_sha != stub["sha256"]:
             raise ValueError(f"SHA-256 mismatch! Expected {stub['sha256']}, got {actual_sha}")
 
+        zstd_bin = shutil.which("zstd") or "/data/user/0/com.agy/files/usr/bin/zstd"
         if stub.get("is_dir"):
-            subprocess.run(["tar", "--zstd", "-xf", str(archive_path), "-C", str(dest_base)], check=True)
+            raw_tar = tmp_dir / "restored.tar"
+            subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(raw_tar)], check=True)
+            subprocess.run(["tar", "-xf", str(raw_tar), "-C", str(dest_base)], check=True)
         else:
             out_file = dest_base / stub["original_name"]
-            subprocess.run(["zstd", "-d", "-q", "-f", str(archive_path), "-o", str(out_file)], check=True)
+            subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(out_file)], check=True)
 
         return {"restored_to": str(dest_base / stub["original_name"]), "sha256_verified": True}
 
