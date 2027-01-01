@@ -69,9 +69,58 @@ MAX_FLOOD_WAIT_SECONDS = 300
 MAX_FLOOD_RETRIES = 5
 
 
-def _zstd_bin() -> str:
-    prefix_zstd = Path(os.environ.get("PREFIX", "/data/user/0/com.agy/files/usr")) / "bin/zstd"
-    return shutil.which("zstd") or str(prefix_zstd)
+def _zstd_bin() -> str | None:
+    which_zstd = shutil.which("zstd")
+    if which_zstd:
+        return which_zstd
+    prefix_zstd = Path(os.environ.get("PREFIX", "/data/user/0/com.agy/files/usr")) / "bin" / "zstd"
+    return str(prefix_zstd) if prefix_zstd.is_file() else None
+
+
+def _zstd_compress(in_path: Path, out_path: Path) -> None:
+    zstd_bin = _zstd_bin()
+    if zstd_bin:
+        subprocess.run([zstd_bin, "-q", "-f", str(in_path), "-o", str(out_path)], check=True)
+        return
+    try:
+        from compression import zstd as py_zstd  # Python 3.14+ stdlib
+        out_path.write_bytes(py_zstd.compress(in_path.read_bytes()))
+        return
+    except ImportError:
+        pass
+    try:
+        import zstandard
+        cctx = zstandard.ZstdCompressor()
+        with in_path.open("rb") as fin, out_path.open("wb") as fout:
+            cctx.copy_stream(fin, fout)
+        return
+    except ImportError as exc:
+        raise RuntimeError(
+            "zstd compression unavailable: install 'zstd' CLI or 'pip install zstandard' (or use Python 3.14+)"
+        ) from exc
+
+
+def _zstd_decompress(in_path: Path, out_path: Path) -> None:
+    zstd_bin = _zstd_bin()
+    if zstd_bin:
+        subprocess.run([zstd_bin, "-d", "-q", "-f", str(in_path), "-o", str(out_path)], check=True)
+        return
+    try:
+        from compression import zstd as py_zstd  # Python 3.14+ stdlib
+        out_path.write_bytes(py_zstd.decompress(in_path.read_bytes()))
+        return
+    except ImportError:
+        pass
+    try:
+        import zstandard
+        dctx = zstandard.ZstdDecompressor()
+        with in_path.open("rb") as fin, out_path.open("wb") as fout:
+            dctx.copy_stream(fin, fout)
+        return
+    except ImportError as exc:
+        raise RuntimeError(
+            "zstd decompression unavailable: install 'zstd' CLI or 'pip install zstandard' (or use Python 3.14+)"
+        ) from exc
 
 
 async def with_flood_retry(
@@ -1269,13 +1318,12 @@ async def tg_offload(
     with tempfile.TemporaryDirectory(prefix="tg-offload-") as tmp:
         tmp_dir = Path(tmp)
         packed = tmp_dir / f"{base}.{ext}"
-        zstd_bin = _zstd_bin()
         if fmt == "zip":
             with _zipfile.ZipFile(packed, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
                 if is_dir:
                     zf.writestr(f"{base}/", b"")
                     for item in sorted(src.rglob("*")):
-                        rel = str(Path(base) / item.relative_to(src))
+                        rel = (Path(base) / item.relative_to(src)).as_posix()
                         if item.is_dir():
                             zf.writestr(f"{rel}/", b"")
                         elif item.is_file():
@@ -1285,11 +1333,13 @@ async def tg_offload(
             with _zipfile.ZipFile(packed, "r") as zf:
                 archive_entries = [n for n in zf.namelist() if not n.endswith("/")][:500]
         elif is_dir:
+            import tarfile as _tarfile
             raw_tar = tmp_dir / f"{base}.tar"
-            subprocess.run(["tar", "-cf", str(raw_tar), "-C", str(src.parent), base], check=True)
-            subprocess.run([zstd_bin, "-q", "-f", str(raw_tar), "-o", str(packed)], check=True)
+            with _tarfile.open(raw_tar, "w:") as tf:
+                tf.add(src, arcname=base)
+            _zstd_compress(raw_tar, packed)
         else:
-            subprocess.run([zstd_bin, "-q", "-f", str(src), "-o", str(packed)], check=True)
+            _zstd_compress(src, packed)
 
         plain_sha = sha256_file(packed)
         plain_size = packed.stat().st_size
@@ -1401,7 +1451,6 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         if actual_sha != stub["sha256"]:
             raise ValueError(f"SHA-256 mismatch! Expected {stub['sha256']}, got {actual_sha}")
 
-        zstd_bin = _zstd_bin()
         if stub.get("archive_format") == "zip":
             import zipfile as _zipfile
             dest_resolved = dest_base.resolve()
@@ -1413,12 +1462,12 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
                 zf.extractall(dest_resolved)
         elif stub.get("is_dir"):
             raw_tar = tmp_dir / "restored.tar"
-            subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(raw_tar)], check=True)
+            _zstd_decompress(archive_path, raw_tar)
             with tarfile.open(raw_tar, "r:") as tf:
                 tf.extractall(path=dest_base, filter="data")
         else:
             out_file = dest_base / safe_name
-            subprocess.run([zstd_bin, "-d", "-q", "-f", str(archive_path), "-o", str(out_file)], check=True)
+            _zstd_decompress(archive_path, out_file)
 
         return {"restored_to": str(dest_base / safe_name), "sha256_verified": True}
 
@@ -1429,7 +1478,6 @@ async def tg_sync_index(direction: str = "push") -> dict:
     if mode not in ("push", "pull"):
         raise ValueError(f"Invalid sync direction: {direction!r}. Expected 'push' or 'pull'.")
 
-    zstd_bin = _zstd_bin()
     if mode == "push":
         init_db().close()
         with tempfile.TemporaryDirectory(prefix="tg-sync-") as tmp:
@@ -1445,7 +1493,7 @@ async def tg_sync_index(direction: str = "push") -> dict:
 
             zst_path = tmp_dir / "tgfs.db.zst"
             enc_path = tmp_dir / "tgfs.db.zst.enc"
-            subprocess.run([zstd_bin, "-q", "-f", str(db_copy), "-o", str(zst_path)], check=True)
+            _zstd_compress(db_copy, zst_path)
             encrypt_file(zst_path, enc_path)
             sha = sha256_file(zst_path)
             enc_size = enc_path.stat().st_size
@@ -1489,7 +1537,7 @@ async def tg_sync_index(direction: str = "push") -> dict:
             db_restored = tmp_dir / "tgfs.db"
             await with_flood_retry(client.download_media, snap_msg, file=str(enc_path))
             decrypt_file(enc_path, zst_path)
-            subprocess.run([zstd_bin, "-d", "-q", "-f", str(zst_path), "-o", str(db_restored)], check=True)
+            _zstd_decompress(zst_path, db_restored)
 
             check_conn = sqlite3.connect(db_restored)
             try:
@@ -1498,14 +1546,14 @@ async def tg_sync_index(direction: str = "push") -> dict:
                 check_conn.close()
 
             DATA_DIR.mkdir(parents=True, exist_ok=True)
+            if _STREAM_RUNTIME is not None:
+                _STREAM_RUNTIME.cache.close()
             tmp_target = DB_PATH.with_suffix(".db.tmp")
             shutil.copy2(db_restored, tmp_target)
             for suffix in ("-wal", "-shm"):
                 DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
             os.replace(tmp_target, DB_PATH)
             _SCHEMA_INIT_PATHS.discard(DB_PATH)
-            if _STREAM_RUNTIME is not None:
-                _STREAM_RUNTIME.cache.close()
     finally:
         await client.disconnect()
 
@@ -1739,14 +1787,15 @@ _STREAM_RUNTIME: StreamingRuntime | None = None
 _STREAM_RUNTIME_LOOP: asyncio.AbstractEventLoop | None = None
 
 
-def get_stream_runtime(port: int = 8091) -> StreamingRuntime:
+def get_stream_runtime(port: int = 8091, host: str | None = None) -> StreamingRuntime:
     global _STREAM_RUNTIME, _STREAM_RUNTIME_LOOP
     try:
         cur_loop = asyncio.get_running_loop()
     except RuntimeError:
         cur_loop = None
+    bind_host = host or os.environ.get("TGFS_HOST", "127.0.0.1")
     if _STREAM_RUNTIME is None or (cur_loop is not None and _STREAM_RUNTIME_LOOP is not cur_loop):
-        _STREAM_RUNTIME = StreamingRuntime(port=port)
+        _STREAM_RUNTIME = StreamingRuntime(host=bind_host, port=port)
         _STREAM_RUNTIME_LOOP = cur_loop
     return _STREAM_RUNTIME
 
@@ -1778,16 +1827,40 @@ async def tg_stream_url(remote_path: str, port: int = 8091, open_player: bool = 
     if isinstance(raw_mm, str) and raw_mm.strip() and raw_mm.strip() != "{}":
         out["media_meta"] = json.loads(raw_mm)
     if open_player:
-        rish_bin = shutil.which("rish")
-        if rish_bin:
-            cmd = f'am start -a android.intent.action.VIEW -d "{url}" -t "video/*"'
+        import mimetypes as _mimetypes
+        guessed_mime, _ = _mimetypes.guess_type(base_name)
+        mime_type = guessed_mime or "video/*"
+        if sys.platform == "win32":
+            try:
+                await asyncio.to_thread(os.startfile, url)  # type: ignore[attr-defined]
+                out["player_launched"] = True
+            except Exception as exc:
+                out["player_launched"] = False
+                out["player_error"] = str(exc)
+        elif sys.platform == "darwin":
+            proc = await asyncio.to_thread(subprocess.run, ["open", url], capture_output=True, text=True)
+            out["player_launched"] = proc.returncode == 0
+            if proc.returncode != 0:
+                out["player_error"] = proc.stderr.strip() or proc.stdout.strip()
+        elif termux_open := shutil.which("termux-open-url"):
+            proc = await asyncio.to_thread(subprocess.run, [termux_open, url], capture_output=True, text=True)
+            out["player_launched"] = proc.returncode == 0
+            if proc.returncode != 0:
+                out["player_error"] = proc.stderr.strip() or proc.stdout.strip()
+        elif rish_bin := shutil.which("rish"):
+            cmd = f'am start -a android.intent.action.VIEW -d "{url}" -t "{mime_type}"'
             proc = await asyncio.to_thread(subprocess.run, [rish_bin, "-c", cmd], capture_output=True, text=True)
+            out["player_launched"] = proc.returncode == 0
+            if proc.returncode != 0:
+                out["player_error"] = proc.stderr.strip() or proc.stdout.strip()
+        elif xdg_open := shutil.which("xdg-open"):
+            proc = await asyncio.to_thread(subprocess.run, [xdg_open, url], capture_output=True, text=True)
             out["player_launched"] = proc.returncode == 0
             if proc.returncode != 0:
                 out["player_error"] = proc.stderr.strip() or proc.stdout.strip()
         else:
             out["player_launched"] = False
-            out["player_error"] = "rish not found"
+            out["player_error"] = "no supported URL/player launcher found"
     return out
 
 
@@ -1920,8 +1993,8 @@ async def run_mcp():
             await _STREAM_RUNTIME.close()
 
 
-async def cmd_serve(port: int = 8091) -> None:
-    rt = get_stream_runtime(port=port)
+async def cmd_serve(port: int = 8091, host: str | None = None) -> None:
+    rt = get_stream_runtime(port=port, host=host)
     srv = await rt.ensure_server()
     print(
         json.dumps(
@@ -2033,8 +2106,9 @@ def main():
     elif cmd == "sync-pull":
         print(json.dumps(asyncio.run(tg_sync_index("pull")), indent=2))
     elif cmd == "serve":
+        rest, host_val = _pop_opt_arg(rest, "--host")
         port = int(rest[0]) if rest else 8091
-        asyncio.run(cmd_serve(port))
+        asyncio.run(cmd_serve(port, host=host_val))
     elif cmd == "stream-url":
         open_player = "--open" in rest
         pos = [a for a in rest if not a.startswith("--")]

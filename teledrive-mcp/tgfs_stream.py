@@ -527,9 +527,9 @@ class StreamingHTTPServer:
         if method == "OPTIONS":
             hdr = (
                 "HTTP/1.1 200 OK\r\n"
-                "DAV: 1\r\n"
+                "DAV: 1, 2\r\n"
                 "MS-Author-Via: DAV\r\n"
-                "Allow: OPTIONS, GET, HEAD, PROPFIND, MKCOL, PUT, DELETE, MOVE, COPY\r\n"
+                "Allow: OPTIONS, GET, HEAD, PROPFIND, MKCOL, PUT, DELETE, MOVE, COPY, LOCK, UNLOCK, PROPPATCH\r\n"
                 "Content-Length: 0\r\n"
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
@@ -538,6 +538,60 @@ class StreamingHTTPServer:
             return True
 
         norm = "/" + remote_path.strip("/")
+        if method == "LOCK":
+            clen = int(headers.get("content-length") or 0)
+            if clen > 0:
+                await reader.readexactly(min(clen, 1024 * 1024))
+            import uuid as _uuid
+            token = f"opaquelocktoken:{_uuid.uuid4()}"
+            body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>'
+                '<D:locktype><D:write/></D:locktype>'
+                '<D:lockscope><D:exclusive/></D:lockscope>'
+                '<D:depth>0</D:depth>'
+                '<D:timeout>Second-3600</D:timeout>'
+                f'<D:locktoken><D:href>{token}</D:href></D:locktoken>'
+                '</D:activelock></D:lockdiscovery></D:prop>'
+            ).encode("utf-8")
+            hdr = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/xml; charset=utf-8\r\n"
+                f"Lock-Token: <{token}>\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(hdr + body)
+            await writer.drain()
+            return True
+
+        if method == "UNLOCK":
+            writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return True
+
+        if method == "PROPPATCH":
+            clen = int(headers.get("content-length") or 0)
+            if clen > 0:
+                await reader.readexactly(min(clen, 1024 * 1024))
+            href = "/dav" + ("" if norm == "/" else quote(norm, safe="/"))
+            body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<D:multistatus xmlns:D="DAV:"><D:response>'
+                f'<D:href>{xml_escape(href)}</D:href>'
+                '<D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat>'
+                '</D:response></D:multistatus>'
+            ).encode("utf-8")
+            hdr = (
+                "HTTP/1.1 207 Multi-Status\r\n"
+                "Content-Type: application/xml; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(hdr + body)
+            await writer.drain()
+            return True
+
         if method == "PROPFIND":
             try:
                 clen = int(headers.get("content-length") or 0)
@@ -600,20 +654,23 @@ class StreamingHTTPServer:
             if self.upload_handler is None or norm == "/":
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return True
-            if "content-length" not in headers:
-                await self._send_error(writer, 411, "Length Required")
-                return True
-            try:
-                total_in = int(headers["content-length"])
-            except ValueError:
-                await self._send_error(writer, 400, "Bad Request")
-                return True
-            if total_in < 0:
-                await self._send_error(writer, 400, "Bad Request")
-                return True
-            if total_in > 2 * 1024 * 1024 * 1024:
-                await self._send_error(writer, 413, "Payload Too Large")
-                return True
+            is_chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+            total_in = 0
+            if not is_chunked:
+                if "content-length" not in headers:
+                    await self._send_error(writer, 411, "Length Required")
+                    return True
+                try:
+                    total_in = int(headers["content-length"])
+                except ValueError:
+                    await self._send_error(writer, 400, "Bad Request")
+                    return True
+                if total_in < 0:
+                    await self._send_error(writer, 400, "Bad Request")
+                    return True
+                if total_in > 2 * 1024 * 1024 * 1024:
+                    await self._send_error(writer, 413, "Payload Too Large")
+                    return True
             if headers.get("expect", "").lower() == "100-continue":
                 writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                 await writer.drain()
@@ -622,14 +679,42 @@ class StreamingHTTPServer:
             os.close(fd)
             tmp_path = Path(tmp_name)
             try:
-                remaining = total_in
-                with tmp_path.open("wb") as fout:
-                    while remaining > 0:
-                        chunk = await asyncio.wait_for(reader.read(min(65536, remaining)), timeout=60.0)
-                        if not chunk:
-                            raise EOFError("Client disconnected during PUT")
-                        fout.write(chunk)
-                        remaining -= len(chunk)
+                if is_chunked:
+                    received = 0
+                    with tmp_path.open("wb") as fout:
+                        while True:
+                            size_line = await asyncio.wait_for(reader.readline(), timeout=60.0)
+                            if not size_line:
+                                raise EOFError("Client disconnected during chunked PUT")
+                            size_str = size_line.split(b";", 1)[0].strip()
+                            chunk_len = int(size_str, 16)
+                            if chunk_len == 0:
+                                while True:
+                                    trailer = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                                    if not trailer or trailer in (b"\r\n", b"\n"):
+                                        break
+                                break
+                            received += chunk_len
+                            if received > 2 * 1024 * 1024 * 1024:
+                                await self._send_error(writer, 413, "Payload Too Large")
+                                return True
+                            rem_chunk = chunk_len
+                            while rem_chunk > 0:
+                                part = await asyncio.wait_for(reader.read(min(65536, rem_chunk)), timeout=60.0)
+                                if not part:
+                                    raise EOFError("Client disconnected during chunked PUT body")
+                                fout.write(part)
+                                rem_chunk -= len(part)
+                            await asyncio.wait_for(reader.readline(), timeout=10.0)
+                else:
+                    remaining = total_in
+                    with tmp_path.open("wb") as fout:
+                        while remaining > 0:
+                            chunk = await asyncio.wait_for(reader.read(min(65536, remaining)), timeout=60.0)
+                            if not chunk:
+                                raise EOFError("Client disconnected during PUT")
+                            fout.write(chunk)
+                            remaining -= len(chunk)
                 await self.upload_handler(norm, tmp_path)
             finally:
                 tmp_path.unlink(missing_ok=True)
@@ -674,6 +759,13 @@ class StreamingHTTPServer:
             dest_norm = "/" + unquote(dest_path).strip("/")
             dest_parent = dest_norm.rsplit("/", 1)[0] or "/"
             dest_name = dest_norm.rsplit("/", 1)[-1]
+            overwrite = headers.get("overwrite", "T").strip().upper() != "F"
+            if overwrite and dest_norm != norm and self.delete_handler is not None:
+                try:
+                    self.resolver(dest_norm)
+                    await self.delete_handler(dest_norm)
+                except FileNotFoundError:
+                    pass
             try:
                 handler(norm, dest_parent, dest_name)
             except FileNotFoundError as exc:
@@ -715,7 +807,7 @@ class StreamingHTTPServer:
                 await self._send_error(writer, 400, "Bad Request")
                 return
             method, target = req_line[0].upper(), req_line[1]
-            allowed = ("GET", "HEAD", "POST", "OPTIONS", "PROPFIND", "MKCOL", "PUT", "DELETE", "MOVE", "COPY")
+            allowed = ("GET", "HEAD", "POST", "OPTIONS", "PROPFIND", "MKCOL", "PUT", "DELETE", "MOVE", "COPY", "LOCK", "UNLOCK", "PROPPATCH")
             if method not in allowed:
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return

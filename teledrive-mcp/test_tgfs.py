@@ -902,5 +902,107 @@ class TestTreeOpsRefcountAndAPI(BaseTGFSTestCase):
         asyncio.run(run_http())
 
 
+class TestCrossPlatformCompat(BaseTGFSTestCase):
+    """Tests for cross-platform zstd fallback and macOS/Windows/iOS WebDAV verbs."""
+
+    def test_zstd_compress_decompress_and_python_fallback(self) -> None:
+        from unittest import mock
+        src = Path(self._tmp.name) / "sample.bin"
+        zst = Path(self._tmp.name) / "sample.bin.zst"
+        out = Path(self._tmp.name) / "sample.out"
+        payload = b"ManCloud cross-platform zstd test " * 256
+        src.write_bytes(payload)
+
+        tgfs._zstd_compress(src, zst)
+        tgfs._zstd_decompress(zst, out)
+        self.assertEqual(out.read_bytes(), payload)
+
+        # Also test fallback when CLI zstd binary is absent (Windows/macOS without zstd CLI)
+        zst2 = Path(self._tmp.name) / "sample2.bin.zst"
+        out2 = Path(self._tmp.name) / "sample2.out"
+        with mock.patch.object(tgfs, "_zstd_bin", return_value=None):
+            tgfs._zstd_compress(src, zst2)
+            tgfs._zstd_decompress(zst2, out2)
+        self.assertEqual(out2.read_bytes(), payload)
+
+    def test_webdav_lock_unlock_proppatch_and_chunked_put(self) -> None:
+        import base64
+        import http.client
+        import tgfs_stream
+
+        uploaded: dict[str, bytes] = {}
+
+        async def fake_upload(remote_path: str, local_path: Path) -> dict:
+            uploaded[remote_path] = local_path.read_bytes()
+            return {"remote_path": remote_path}
+
+        async def run() -> None:
+            cache = tgfs_stream.BoundedLRUBlockCache(lambda *_: b"", prefetch_ahead=0)
+            srv = tgfs_stream.StreamingHTTPServer(
+                cache,
+                tgfs.db_stat,
+                port=0,
+                ls_resolver=tgfs.db_ls,
+                upload_handler=fake_upload,
+            )
+            await srv.start()
+            try:
+                def _checks() -> None:
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    basic = "Basic " + base64.b64encode(f"ghost:{srv.token}".encode()).decode("ascii")
+                    auth = {"Authorization": basic}
+
+                    conn.request("OPTIONS", "/dav/", headers=auth)
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("2", r.getheader("DAV") or "")
+                    self.assertIn("LOCK", r.getheader("Allow") or "")
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    conn.request("LOCK", "/dav/note.txt", body=b"", headers=auth)
+                    r = conn.getresponse()
+                    body = r.read().decode("utf-8")
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("opaquelocktoken:", body)
+                    lock_hdr = r.getheader("Lock-Token") or ""
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    conn.request("UNLOCK", "/dav/note.txt", headers={**auth, "Lock-Token": lock_hdr})
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 204)
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    conn.request("PROPPATCH", "/dav/note.txt", body=b"", headers=auth)
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 207)
+                    self.assertIn("multistatus", r.read().decode("utf-8"))
+                    conn.close()
+
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    chunked_body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                    conn.request(
+                        "PUT",
+                        "/dav/chunked.txt",
+                        body=chunked_body,
+                        headers={**auth, "Transfer-Encoding": "chunked"},
+                    )
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 201)
+                    self.assertEqual(uploaded["/chunked.txt"], b"hello world")
+                    conn.close()
+
+                await asyncio.to_thread(_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
