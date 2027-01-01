@@ -539,9 +539,16 @@ class StreamingHTTPServer:
 
         norm = "/" + remote_path.strip("/")
         if method == "LOCK":
-            clen = int(headers.get("content-length") or 0)
+            try:
+                clen = int(headers.get("content-length") or 0)
+            except ValueError:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
+            if clen < 0 or clen > 1024 * 1024:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
             if clen > 0:
-                await reader.readexactly(min(clen, 1024 * 1024))
+                await asyncio.wait_for(reader.readexactly(clen), timeout=15.0)
             import uuid as _uuid
             token = f"opaquelocktoken:{_uuid.uuid4()}"
             body = (
@@ -571,9 +578,16 @@ class StreamingHTTPServer:
             return True
 
         if method == "PROPPATCH":
-            clen = int(headers.get("content-length") or 0)
+            try:
+                clen = int(headers.get("content-length") or 0)
+            except ValueError:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
+            if clen < 0 or clen > 1024 * 1024:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
             if clen > 0:
-                await reader.readexactly(min(clen, 1024 * 1024))
+                await asyncio.wait_for(reader.readexactly(clen), timeout=15.0)
             href = "/dav" + ("" if norm == "/" else quote(norm, safe="/"))
             body = (
                 '<?xml version="1.0" encoding="utf-8"?>'
@@ -687,7 +701,14 @@ class StreamingHTTPServer:
                             if not size_line:
                                 raise EOFError("Client disconnected during chunked PUT")
                             size_str = size_line.split(b";", 1)[0].strip()
-                            chunk_len = int(size_str, 16)
+                            try:
+                                chunk_len = int(size_str, 16)
+                            except ValueError:
+                                await self._send_error(writer, 400, "Bad Request")
+                                return True
+                            if chunk_len < 0:
+                                await self._send_error(writer, 400, "Bad Request")
+                                return True
                             if chunk_len == 0:
                                 while True:
                                     trailer = await asyncio.wait_for(reader.readline(), timeout=10.0)
@@ -760,14 +781,14 @@ class StreamingHTTPServer:
             dest_parent = dest_norm.rsplit("/", 1)[0] or "/"
             dest_name = dest_norm.rsplit("/", 1)[-1]
             overwrite = headers.get("overwrite", "T").strip().upper() != "F"
-            if overwrite and dest_norm != norm and self.delete_handler is not None:
-                try:
-                    self.resolver(dest_norm)
-                    await self.delete_handler(dest_norm)
-                except FileNotFoundError:
-                    pass
             try:
-                handler(norm, dest_parent, dest_name)
+                try:
+                    handler(norm, dest_parent, dest_name)
+                except FileExistsError:
+                    if not overwrite or dest_norm == norm or self.delete_handler is None:
+                        raise
+                    await self.delete_handler(dest_norm)
+                    handler(norm, dest_parent, dest_name)
             except FileNotFoundError as exc:
                 await self._send_error(writer, 404, "Not Found", body_text=str(exc))
                 return True
