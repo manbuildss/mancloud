@@ -34,10 +34,12 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.time.Instant;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class GhostDocumentsProvider extends DocumentsProvider {
     public static final String AUTHORITY = "com.ghost.teledrive.documents";
     public static final String ROOT_ID = "ghost_root";
+    private final ConcurrentHashMap<String, Long> pendingDocs = new ConcurrentHashMap<>();
 
     private static final String[] DEFAULT_ROOT_PROJECTION = new String[]{
             Root.COLUMN_ROOT_ID,
@@ -186,6 +188,16 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 rootObj.put("kind", "folder");
             } catch (Exception ignored) {}
             addRow(result, rootObj);
+            return result;
+        }
+        if (pendingDocs.containsKey(documentId)) {
+            JSONObject pendingObj = new JSONObject();
+            try {
+                pendingObj.put("remote_path", documentId);
+                pendingObj.put("kind", "file");
+                pendingObj.put("size", 0L);
+            } catch (Exception ignored) {}
+            addRow(result, pendingObj);
             return result;
         }
         try {
@@ -414,7 +426,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                                 long len = finalTmp.length();
                                 HttpURLConnection conn = (HttpURLConnection) new URL(putUrl).openConnection();
                                 conn.setConnectTimeout(10000);
-                                conn.setReadTimeout(120000);
+                                conn.setReadTimeout(300000);
                                 conn.setRequestMethod("PUT");
                                 conn.setDoOutput(true);
                                 conn.setFixedLengthStreamingMode(len);
@@ -432,6 +444,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                             } catch (Exception e) {
                                 android.util.Log.e("GhostDrive", "Upload failed for " + documentId, e);
                             } finally {
+                                pendingDocs.remove(documentId);
                                 finalTmp.delete();
                             }
                         }
@@ -470,29 +483,16 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 throw new FileNotFoundException("Failed to create folder: " + e.getMessage());
             }
         } else {
-            try {
-                String putUrl = getBaseUrl() + "/dav" + encodePathSegments(childPath)
-                        + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
-                HttpURLConnection conn = (HttpURLConnection) new URL(putUrl).openConnection();
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(30000);
-                conn.setRequestMethod("PUT");
-                conn.setDoOutput(true);
-                conn.setFixedLengthStreamingMode(0);
-                int code = conn.getResponseCode();
-                conn.disconnect();
-                if (code < 200 || code >= 300) {
-                    throw new IOException("PUT HTTP " + code);
-                }
-            } catch (Exception e) {
-                throw new FileNotFoundException("Failed to create file: " + e.getMessage());
-            }
+            pendingDocs.put(childPath, System.currentTimeMillis());
         }
         return childPath;
     }
 
     @Override
     public void deleteDocument(String documentId) throws FileNotFoundException {
+        if (pendingDocs.remove(documentId) != null) {
+            return;
+        }
         try {
             String delUrl = getBaseUrl() + "/dav" + encodePathSegments(documentId)
                     + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
