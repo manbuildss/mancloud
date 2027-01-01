@@ -317,6 +317,28 @@ def init_db() -> sqlite3.Connection:
         """
     )
     conn.execute("INSERT OR IGNORE INTO sync_state (id, revision, dirty, last_pushed_at) VALUES (1, 0, 0, '')")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trash (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            remote_path TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            msg_id INTEGER,
+            msg_ids TEXT DEFAULT '[]',
+            part_sizes TEXT DEFAULT '[]',
+            size INTEGER DEFAULT 0,
+            sha256 TEXT DEFAULT '',
+            encrypted INTEGER DEFAULT 0,
+            tags TEXT DEFAULT '[]',
+            topic_id INTEGER,
+            archive_entries TEXT DEFAULT '[]',
+            media_meta TEXT DEFAULT '{}',
+            thumb_path TEXT DEFAULT '',
+            created_at TEXT NOT NULL,
+            trashed_at TEXT NOT NULL
+        )
+        """
+    )
     try:
         has_fts5 = bool(
             conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0]
@@ -704,6 +726,10 @@ def db_search(query: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _mark_db_dirty(conn: sqlite3.Connection) -> None:
+    conn.execute("UPDATE sync_state SET revision = revision + 1, dirty = 1 WHERE id = 1")
+
+
 def tg_tag(remote_path: str, tags: list[str] | str) -> dict:
     norm = "/" + remote_path.strip("/")
     norm_tags = _normalize_tags(tags)
@@ -712,6 +738,7 @@ def tg_tag(remote_path: str, tags: list[str] | str) -> dict:
         if not row:
             raise FileNotFoundError(f"Not found in index: {norm}")
         conn.execute("UPDATE files SET tags = ? WHERE remote_path = ?", (json.dumps(norm_tags), norm))
+        _mark_db_dirty(conn)
         conn.commit()
     return {"remote_path": norm, "tags": norm_tags}
 
@@ -720,10 +747,12 @@ def db_mkdir(remote_path: str) -> dict:
     norm = "/" + remote_path.strip("/")
     now = datetime.now(timezone.utc).isoformat()
     with closing(init_db()) as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT OR IGNORE INTO files (remote_path, kind, msg_id, size, sha256, encrypted, created_at) VALUES (?, 'folder', NULL, 0, '', 0, ?)",
             (norm, now),
         )
+        if cur.rowcount:
+            _mark_db_dirty(conn)
         conn.commit()
     return {"created": norm}
 
@@ -783,6 +812,7 @@ def _relocate_tree(old_path: str, new_path: str) -> dict:
                 "UPDATE files SET remote_path = ? WHERE remote_path = ?",
                 (updated, dpath),
             )
+        _mark_db_dirty(conn)
         conn.commit()
     for p in relocated_paths:
         _invalidate_stream_cache(p)
@@ -879,6 +909,7 @@ def db_copy(remote_path: str, target_parent: str, new_name: str | None = None) -
                     now,
                 ),
             )
+        _mark_db_dirty(conn)
         conn.commit()
     try:
         return db_stat(new_path)
@@ -910,14 +941,21 @@ def db_stats() -> dict:
     }
 
 
-def _collect_unreferenced_blobs(conn: sqlite3.Connection, deleting_paths: list[str], candidate_mids: list[int], candidate_thumbs: list[str]) -> tuple[list[int], list[str]]:
+def _collect_unreferenced_blobs(conn: sqlite3.Connection, deleting_paths: list[str], candidate_mids: list[int], candidate_thumbs: list[str], exclude_trash_ids: list[int] | None = None) -> tuple[list[int], list[str]]:
     if not candidate_mids and not candidate_thumbs:
         return [], []
     del_set = set(deleting_paths)
+    del_trash = set(exclude_trash_ids or [])
     still_mids: set[int] = set()
     still_thumbs: set[str] = set()
     for r in conn.execute("SELECT remote_path, msg_id, msg_ids, thumb_path FROM files").fetchall():
         if r["remote_path"] in del_set:
+            continue
+        still_mids.update(_parse_msg_ids(dict(r)))
+        if r["thumb_path"]:
+            still_thumbs.add(r["thumb_path"])
+    for r in conn.execute("SELECT id, msg_id, msg_ids, thumb_path FROM trash").fetchall():
+        if r["id"] in del_trash:
             continue
         still_mids.update(_parse_msg_ids(dict(r)))
         if r["thumb_path"]:
@@ -1137,6 +1175,7 @@ THUMBS_DIR_NAME = "thumbs"
 MAX_THUMB_BYTES = 15 * 1024
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v"}
+AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav", ".aac"}
 
 
 def _thumb_dir() -> Path:
@@ -1198,7 +1237,7 @@ async def _get_or_generate_thumb(remote_path: str) -> bytes | None:
     clean_name = meta["remote_path"].removesuffix(".enc")
     ext = Path(clean_name).suffix.lower()
     tsize = int(meta.get("size") or 0)
-    if tsize <= 0 or (ext not in IMAGE_EXTS and ext not in VIDEO_EXTS):
+    if tsize <= 0 or (ext not in IMAGE_EXTS and ext not in VIDEO_EXTS and ext not in AUDIO_EXTS):
         _THUMB_NEG_CACHE[remote_path] = now_ts + 600.0
         return None
     if ext in IMAGE_EXTS and tsize > 25 * 1024 * 1024:
@@ -1246,14 +1285,15 @@ async def _get_or_generate_thumb(remote_path: str) -> bytes | None:
 
 
 def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, dict]:
-    """Generate an encrypted <=15 KiB WebP micro-thumbnail and media_meta dict for images/videos."""
+    """Generate an encrypted <=15 KiB WebP micro-thumbnail and media_meta dict for images/videos/audio."""
     if not src.is_file():
         return "", {}
     ext = src.suffix.lower()
-    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+    if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS and ext not in AUDIO_EXTS:
         return "", {}
 
-    meta: dict = {"kind": "image" if ext in IMAGE_EXTS else "video"}
+    kind = "image" if ext in IMAGE_EXTS else ("video" if ext in VIDEO_EXTS else "audio")
+    meta: dict = {"kind": kind}
     raw_thumb: bytes | None = None
 
     if ext in IMAGE_EXTS:
@@ -1275,7 +1315,7 @@ def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, di
                         break
         except Exception:
             pass
-    elif ext in VIDEO_EXTS:
+    elif ext in VIDEO_EXTS or ext in AUDIO_EXTS:
         ffprobe_bin = shutil.which("ffprobe")
         ffmpeg_bin = shutil.which("ffmpeg")
         if ffprobe_bin:
@@ -1303,8 +1343,18 @@ def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, di
                             meta["duration"] = round(float(fmt_info["duration"]), 2)
                         except (TypeError, ValueError):
                             pass
+                    if fmt_info.get("bit_rate") is not None:
+                        try:
+                            meta["bit_rate"] = int(fmt_info["bit_rate"])
+                        except (TypeError, ValueError):
+                            pass
+                    tags_dict = fmt_info.get("tags") or {}
+                    for tk in ("title", "artist", "album"):
+                        val = tags_dict.get(tk) or tags_dict.get(tk.upper())
+                        if val:
+                            meta[tk] = str(val)[:120]
                     for st in probe.get("streams") or []:
-                        if st.get("codec_type") == "video" and "video_codec" not in meta:
+                        if st.get("codec_type") == "video" and "video_codec" not in meta and ext in VIDEO_EXTS:
                             meta["video_codec"] = st.get("codec_name")
                             meta["width"] = st.get("width")
                             meta["height"] = st.get("height")
@@ -1316,27 +1366,24 @@ def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, di
             try:
                 with tempfile.TemporaryDirectory(prefix="tg-thumb-") as tmp:
                     out_webp = Path(tmp) / "thumb.webp"
-                    seek_sec = "1" if float(meta.get("duration", 2) or 2) >= 2 else "0"
+                    seek_sec = "1" if (ext in VIDEO_EXTS and float(meta.get("duration", 2) or 2) >= 2) else "0"
                     for scale, q in ((320, 55), (200, 35)):
-                        proc = subprocess.run(
-                            [
-                                ffmpeg_bin,
-                                "-y",
-                                "-ss",
-                                seek_sec,
-                                "-i",
-                                str(src),
-                                "-vframes",
-                                "1",
-                                "-vf",
-                                f"scale='min({scale},iw)':-2",
-                                "-q:v",
-                                str(q),
-                                str(out_webp),
-                            ],
-                            capture_output=True,
-                            timeout=15,
-                        )
+                        cmd = [ffmpeg_bin, "-y"]
+                        if ext in VIDEO_EXTS:
+                            cmd += ["-ss", seek_sec]
+                        cmd += [
+                            "-i",
+                            str(src),
+                            "-an",
+                            "-vframes",
+                            "1",
+                            "-vf",
+                            f"scale='min({scale},iw)':-2",
+                            "-q:v",
+                            str(q),
+                            str(out_webp),
+                        ]
+                        proc = subprocess.run(cmd, capture_output=True, timeout=15)
                         if proc.returncode == 0 and out_webp.is_file():
                             candidate = out_webp.read_bytes()
                             if len(candidate) <= MAX_THUMB_BYTES:
@@ -1363,6 +1410,7 @@ async def tg_write(
     client: TelegramClient | None = None,
     entity=None,
     cfg: dict | None = None,
+    encrypt: bool = False,
 ) -> dict:
     src = Path(local_path).resolve()
     if not src.is_file():
@@ -1380,26 +1428,55 @@ async def tg_write(
         pass
 
     norm_tags = _normalize_tags(tags)
+    sha = await asyncio.to_thread(sha256_file, src)
+    size = src.stat().st_size
+    enc_flag = 1 if encrypt else 0
+
+    dedup_row: dict | None = None
+    with closing(init_db()) as conn:
+        hit = conn.execute(
+            "SELECT * FROM files WHERE kind = 'file' AND sha256 = ? AND size = ? AND encrypted = ? AND msg_id IS NOT NULL LIMIT 1",
+            (sha, size, enc_flag),
+        ).fetchone()
+        if hit:
+            dedup_row = dict(hit)
+
     thumb_path_str, media_meta = await asyncio.to_thread(_generate_micro_thumb_and_meta, src, norm)
-    owns_client = client is None
-    if owns_client:
-        client, cfg = await get_client()
-    elif cfg is None:
-        cfg = load_config()
+    owns_client = client is None and dedup_row is None
+    if dedup_row is not None:
+        msg_ids = _parse_msg_ids(dedup_row)
+        raw_ps = dedup_row.get("part_sizes")
+        part_sizes = json.loads(raw_ps) if isinstance(raw_ps, str) and raw_ps.strip() else []
+        resolved_topic = dedup_row.get("topic_id")
+        if not thumb_path_str and dedup_row.get("thumb_path"):
+            thumb_path_str = dedup_row["thumb_path"]
+            media_meta = json.loads(dedup_row.get("media_meta") or "{}")
+    else:
+        if client is None:
+            client, cfg = await get_client()
+        elif cfg is None:
+            cfg = load_config()
+
     try:
-        if entity is None:
-            entity = await resolve_channel(client, cfg)
-        resolved_topic = resolve_topic_id(norm, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
-        msg_ids, part_sizes = await upload_file_parts(client, entity, src, norm, topic_id=resolved_topic)
-        sha = await asyncio.to_thread(sha256_file, src)
-        size = src.stat().st_size
+        if dedup_row is None:
+            if entity is None:
+                entity = await resolve_channel(client, cfg)
+            resolved_topic = resolve_topic_id(norm, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
+            if encrypt:
+                with tempfile.TemporaryDirectory(prefix="tg-enc-") as tmp:
+                    enc_tmp = Path(tmp) / ((src.name or "payload") + ".enc")
+                    await asyncio.to_thread(encrypt_file, src, enc_tmp)
+                    msg_ids, part_sizes = await upload_file_parts(client, entity, enc_tmp, norm, topic_id=resolved_topic)
+            else:
+                msg_ids, part_sizes = await upload_file_parts(client, entity, src, norm, topic_id=resolved_topic)
+
         now = datetime.now(timezone.utc).isoformat()
         with closing(init_db()) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO files
                 (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, created_at)
-                VALUES (?, 'file', ?, ?, ?, ?, ?, 0, ?, ?, '[]', ?, ?, ?)
+                VALUES (?, 'file', ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
                 """,
                 (
                     norm,
@@ -1408,6 +1485,7 @@ async def tg_write(
                     json.dumps(part_sizes),
                     size,
                     sha,
+                    enc_flag,
                     json.dumps(norm_tags),
                     resolved_topic,
                     json.dumps(media_meta),
@@ -1415,10 +1493,13 @@ async def tg_write(
                     now,
                 ),
             )
+            _mark_db_dirty(conn)
             conn.commit()
             unref_mids, unref_thumbs = _collect_unreferenced_blobs(conn, [norm] if not old_msg_ids else [], old_msg_ids, [old_thumb] if old_thumb else [])
-        if unref_mids:
+        if unref_mids and client is not None:
             try:
+                if entity is None:
+                    entity = await resolve_channel(client, cfg or load_config())
                 await with_flood_retry(client.delete_messages, entity, unref_mids)
             except Exception:
                 pass
@@ -1433,17 +1514,19 @@ async def tg_write(
             "part_sizes": part_sizes,
             "size": size,
             "sha256": sha,
+            "encrypted": bool(encrypt),
+            "deduplicated": dedup_row is not None,
             "tags": norm_tags,
             "topic_id": resolved_topic,
             "media_meta": media_meta,
             "thumb_path": thumb_path_str,
         }
     except Exception:
-        if thumb_path_str:
+        if thumb_path_str and (dedup_row is None or thumb_path_str != dedup_row.get("thumb_path")):
             Path(thumb_path_str).unlink(missing_ok=True)
         raise
     finally:
-        if owns_client:
+        if owns_client and client is not None:
             await client.disconnect()
 
 
@@ -1763,6 +1846,7 @@ async def tg_patch(
             meta["remote_path"],
             tags=tags,
             topic_id=meta.get("topic_id"),
+            encrypt=bool(meta.get("encrypted", 0)),
         )
     res["patched_mode"] = m
     return res
@@ -1938,8 +2022,9 @@ async def tg_inspect(
     max_chars: int = 16000,
     outline: bool = False,
     line_numbers: bool = False,
+    ocr: bool = False,
 ) -> dict:
-    """Inspect and format PDFs, DOCX, XLSX, PPTX, CSV, JSON, TOML, or code without downloading the full file."""
+    """Inspect and format PDFs, DOCX, XLSX, PPTX, CSV, JSON, TOML, images (OCR), or code without downloading the full file."""
     meta = db_stat(remote_path)
     if meta["kind"] != "file":
         raise ValueError(f"Not an inspectable file: {remote_path}")
@@ -1949,6 +2034,24 @@ async def tg_inspect(
 
     rt = get_stream_runtime()
     await rt.ensure_connected()
+
+    if ocr and ext in IMAGE_EXTS:
+        tess_bin = shutil.which("tesseract")
+        if not tess_bin:
+            return {"remote_path": meta["remote_path"], "format": "ocr", "ocr_available": False, "content": "(tesseract binary not installed)"}
+        if tsize > 25 * 1024 * 1024:
+            raise ValueError("Image too large for OCR (> 25 MiB)")
+        img_bytes = await rt.cache.read_range(meta["remote_path"], 0, tsize - 1, tsize) if tsize > 0 else b""
+        def _run_ocr() -> str:
+            with tempfile.TemporaryDirectory(prefix="tg-ocr-") as tmp:
+                img_path = Path(tmp) / (Path(clean_name).name or f"img{ext}")
+                img_path.write_bytes(img_bytes)
+                proc = subprocess.run([tess_bin, str(img_path), "stdout"], capture_output=True, text=True, timeout=30)
+                if proc.returncode != 0:
+                    raise RuntimeError(proc.stderr.strip() or "tesseract failed")
+                return proc.stdout.strip()
+        txt = await asyncio.to_thread(_run_ocr)
+        return {"remote_path": meta["remote_path"], "format": "ocr", "ocr_available": True, "truncated": len(txt) > max_chars, "content": txt[:max_chars]}
 
     if ext in (".docx", ".xlsx", ".pptx"):
         loop = asyncio.get_running_loop()
@@ -2118,11 +2221,13 @@ async def tg_rm(
     client: TelegramClient | None = None,
     entity=None,
     cfg: dict | None = None,
+    permanent: bool = False,
 ) -> dict:
     norm = "/" + remote_path.strip("/")
     if norm == "/":
         raise ValueError("Cannot delete root '/'")
     esc_prefix = _escape_like(norm) + "/%"
+    now = datetime.now(timezone.utc).isoformat()
     with closing(init_db()) as conn:
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
@@ -2132,6 +2237,32 @@ async def tg_rm(
         if not rows:
             raise FileNotFoundError(f"Not found in index: {norm}")
         deleting_paths = [r["remote_path"] for r in rows]
+        if not permanent:
+            trash_ids: list[int] = []
+            for r in rows:
+                cur = conn.execute(
+                    """
+                    INSERT INTO trash
+                    (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, created_at, trashed_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r["remote_path"], r["kind"], r["msg_id"], r["msg_ids"], r["part_sizes"],
+                        r["size"], r["sha256"], r["encrypted"], r["tags"], r["topic_id"],
+                        r["archive_entries"], r["media_meta"], r["thumb_path"], r["created_at"], now,
+                    ),
+                )
+                trash_ids.append(cur.lastrowid)
+            conn.execute(
+                "DELETE FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\'",
+                (norm, esc_prefix),
+            )
+            _mark_db_dirty(conn)
+            conn.commit()
+            for dp in deleting_paths:
+                _invalidate_stream_cache(dp)
+            return {"trashed": norm, "trashed_count": len(deleting_paths), "trash_ids": trash_ids, "permanent": False}
+
         cand_mids: list[int] = []
         cand_thumbs: list[str] = []
         for r in rows:
@@ -2143,6 +2274,7 @@ async def tg_rm(
             "DELETE FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\'",
             (norm, esc_prefix),
         )
+        _mark_db_dirty(conn)
         conn.commit()
 
     owns_client = client is None
@@ -2159,9 +2291,82 @@ async def tg_rm(
             Path(tpath).unlink(missing_ok=True)
         for dp in deleting_paths:
             _invalidate_stream_cache(dp)
-        return {"deleted": norm, "deleted_count": len(deleting_paths), "msg_ids": unref_mids}
+        return {"deleted": norm, "deleted_count": len(deleting_paths), "msg_ids": unref_mids, "permanent": True}
     finally:
         if owns_client:
+            await client.disconnect()
+
+
+def tg_trash_list() -> list[dict]:
+    with closing(init_db()) as conn:
+        rows = conn.execute("SELECT * FROM trash ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def tg_restore(trash_id: int, new_path: str | None = None) -> dict:
+    with closing(init_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM trash WHERE id = ?", (int(trash_id),)).fetchone()
+        if not row:
+            raise FileNotFoundError(f"Trash item not found: {trash_id}")
+        target = "/" + (new_path or row["remote_path"]).strip("/")
+        if conn.execute("SELECT 1 FROM files WHERE remote_path = ?", (target,)).fetchone():
+            raise FileExistsError(f"Destination already exists: {target}")
+        conn.execute(
+            """
+            INSERT INTO files
+            (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                target, row["kind"], row["msg_id"], row["msg_ids"], row["part_sizes"],
+                row["size"], row["sha256"], row["encrypted"], row["tags"], row["topic_id"],
+                row["archive_entries"], row["media_meta"], row["thumb_path"], row["created_at"],
+            ),
+        )
+        conn.execute("DELETE FROM trash WHERE id = ?", (int(trash_id),))
+        _mark_db_dirty(conn)
+        conn.commit()
+    return {"restored": target, "trash_id": int(trash_id)}
+
+
+async def tg_empty_trash(
+    client: TelegramClient | None = None,
+    entity=None,
+    cfg: dict | None = None,
+) -> dict:
+    with closing(init_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("SELECT * FROM trash").fetchall()
+        if not rows:
+            return {"purged_count": 0, "msg_ids": []}
+        trash_ids = [r["id"] for r in rows]
+        cand_mids: list[int] = []
+        cand_thumbs: list[str] = []
+        for r in rows:
+            cand_mids.extend(_parse_msg_ids(dict(r)))
+            if r["thumb_path"]:
+                cand_thumbs.append(r["thumb_path"])
+        unref_mids, unref_thumbs = _collect_unreferenced_blobs(conn, [], cand_mids, cand_thumbs, exclude_trash_ids=trash_ids)
+        conn.execute("DELETE FROM trash")
+        _mark_db_dirty(conn)
+        conn.commit()
+
+    owns_client = client is None and bool(unref_mids)
+    if owns_client:
+        client, cfg = await get_client()
+    elif cfg is None and unref_mids:
+        cfg = load_config()
+    try:
+        if unref_mids and client is not None:
+            if entity is None:
+                entity = await resolve_channel(client, cfg)
+            await with_flood_retry(client.delete_messages, entity, unref_mids)
+        for tpath in unref_thumbs:
+            Path(tpath).unlink(missing_ok=True)
+        return {"purged_count": len(rows), "msg_ids": unref_mids}
+    finally:
+        if owns_client and client is not None:
             await client.disconnect()
 
 
@@ -2451,6 +2656,7 @@ async def tg_sync_index(direction: str = "push") -> dict:
                 for stale in old_snaps[2:]:
                     try:
                         await with_flood_retry(client.unpin_message, entity, stale.id)
+                        await with_flood_retry(client.delete_messages, entity, [stale.id])
                     except Exception:
                         pass
             finally:
@@ -2548,6 +2754,7 @@ class StreamingRuntime:
         self.server: StreamingHTTPServer | None = None
         self._lock = asyncio.Lock()
         self._msg_lock = asyncio.Lock()
+        self._flood_until = 0.0
 
     async def ensure_connected(self) -> tuple[TelegramClient, object]:
         async with self._lock:
@@ -2630,7 +2837,11 @@ class StreamingRuntime:
         slice_size = 1024 * 1024
         max_chunks = max(1, (slice_need + slice_size - 1) // slice_size) + 1
 
+        loop = asyncio.get_running_loop()
         for attempt in range(MAX_FLOOD_RETRIES + 1):
+            now = loop.time()
+            if self._flood_until > now:
+                await asyncio.sleep(self._flood_until - now)
             msg = await self._get_message(msg_id, force_refresh=(attempt > 0))
             buf = bytearray()
             try:
@@ -2660,6 +2871,7 @@ class StreamingRuntime:
                 if attempt >= MAX_FLOOD_RETRIES:
                     raise RuntimeError(f"Telegram FloodWaitError exceeded retries (wait={exc.seconds}s)") from exc
                 wait_sec = min(max(int(getattr(exc, "seconds", 1)), 1) + 1, MAX_FLOOD_WAIT_SECONDS)
+                self._flood_until = max(self._flood_until, loop.time() + wait_sec)
                 await asyncio.sleep(wait_sec)
         raise RuntimeError(f"Failed to read Telegram msg {msg_id}")
 
@@ -2872,9 +3084,12 @@ TOOLS = [
     {"name": "tg_write", "description": "Upload a local file directly to Telegram.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path", "remote_path"]}},
     {"name": "tg_mkdir", "description": "Create a virtual folder in TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_tree", "description": "Show a compact hierarchical tree view of cloud folders with rolled-up file counts and sizes.", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}, "max_depth": {"type": "integer", "default": 3}, "include_files": {"type": "boolean", "default": True}, "output_format": {"type": "string", "enum": ["text", "json"], "default": "text"}}}},
-    {"name": "tg_inspect", "description": "Inspect & format PDF (page range), DOCX, XLSX/CSV (Markdown table), PPTX, JSON/TOML, or code outline without downloading the whole file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "pages": {"type": "string"}, "sheet": {"type": "string"}, "row_start": {"type": "integer", "default": 1}, "max_rows": {"type": "integer", "default": 50}, "max_cols": {"type": "integer", "default": 20}, "max_chars": {"type": "integer", "default": 16000}, "outline": {"type": "boolean", "default": False}, "line_numbers": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
+    {"name": "tg_inspect", "description": "Inspect & format PDF (page range), DOCX, XLSX/CSV (Markdown table), PPTX, JSON/TOML, or code outline without downloading the whole file (optional tesseract OCR for images).", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "pages": {"type": "string"}, "sheet": {"type": "string"}, "row_start": {"type": "integer", "default": 1}, "max_rows": {"type": "integer", "default": 50}, "max_cols": {"type": "integer", "default": 20}, "max_chars": {"type": "integer", "default": 16000}, "outline": {"type": "boolean", "default": False}, "line_numbers": {"type": "boolean", "default": False}, "ocr": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
     {"name": "tg_organize", "description": "Auto-tag and optionally sort messy cloud files into /Docs, /Data, /Media, /Code, /Archives (dry_run=True by default).", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}, "auto_tag": {"type": "boolean", "default": True}, "move_files": {"type": "boolean", "default": False}, "dry_run": {"type": "boolean", "default": True}}}},
-    {"name": "tg_rm", "description": "Delete a file from Telegram and TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
+    {"name": "tg_rm", "description": "Move a file to Trash (default) or permanently delete it from Telegram and TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "permanent": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
+    {"name": "tg_trash_list", "description": "List files currently in TGFS Trash.", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "tg_restore", "description": "Restore a file from TGFS Trash back to active index.", "inputSchema": {"type": "object", "properties": {"trash_id": {"type": "integer"}, "new_path": {"type": "string"}}, "required": ["trash_id"]}},
+    {"name": "tg_empty_trash", "description": "Permanently purge all trashed entries and safely delete unreferenced Telegram blobs.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "tg_offload", "description": "Compress (zstd or seekable zip), AES-256-GCM encrypt, upload to Telegram, replace local file/folder with .tgstub pointer, and free phone storage.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_dir": {"type": "string", "default": "/vault"}, "encrypt": {"type": "boolean", "default": True}, "keep_local": {"type": "boolean", "default": False}, "archive_format": {"type": "string", "enum": ["zst", "zip"], "default": "zst"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path"]}},
     {"name": "tg_hydrate", "description": "Restore a .tgstub pointer back to local disk with SHA-256 verification and AES-256-GCM decryption.", "inputSchema": {"type": "object", "properties": {"stub_path": {"type": "string"}, "target_dir": {"type": "string"}}, "required": ["stub_path"]}},
     {"name": "tg_sync_index", "description": "Push (compress, encrypt, upload & pin) or pull (restore from latest pinned snapshot) the local tgfs.db index.", "inputSchema": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["push", "pull"], "default": "push"}}}},
@@ -2950,6 +3165,7 @@ async def run_mcp():
                             max_chars=int(a.get("max_chars", 16000)),
                             outline=bool(a.get("outline", False)),
                             line_numbers=bool(a.get("line_numbers", False)),
+                            ocr=bool(a.get("ocr", False)),
                         )
                     elif name == "tg_organize":
                         out = tg_organize(
@@ -2984,7 +3200,13 @@ async def run_mcp():
                     elif name == "tg_mkdir":
                         out = db_mkdir(a["remote_path"])
                     elif name == "tg_rm":
-                        out = await tg_rm(a["remote_path"])
+                        out = await tg_rm(a["remote_path"], permanent=bool(a.get("permanent", False)))
+                    elif name == "tg_trash_list":
+                        out = tg_trash_list()
+                    elif name == "tg_restore":
+                        out = tg_restore(int(a["trash_id"]), new_path=a.get("new_path"))
+                    elif name == "tg_empty_trash":
+                        out = await tg_empty_trash()
                     elif name == "tg_offload":
                         out = await tg_offload(a["local_path"], a.get("remote_dir", "/vault"), a.get("encrypt", True), a.get("keep_local", False), a.get("archive_format", "zst"), tags=a.get("tags"), topic_id=a.get("topic_id"))
                     elif name == "tg_hydrate":

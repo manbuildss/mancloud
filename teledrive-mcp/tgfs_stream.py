@@ -199,7 +199,7 @@ class BoundedLRUBlockCache:
             t.add_done_callback(lambda done, fk=file_key: self._prefetch_tasks.get(fk, set()).discard(done))
 
     async def read_range(self, file_key: str, start: int, end: int, total_size: int) -> bytes:
-        """Read inclusive byte range [start, end] from cached chunks."""
+        """Read inclusive byte range [start, end] from cached chunks (parallelized across chunks)."""
         if total_size == 0 or start > end or start >= total_size:
             return b""
         end = min(end, total_size - 1)
@@ -207,9 +207,20 @@ class BoundedLRUBlockCache:
         first_chunk = start // CHUNK_SIZE
         last_chunk = end // CHUNK_SIZE
 
+        if first_chunk == last_chunk:
+            chunk = await self.get_chunk(file_key, first_chunk, total_chunks, prefetch=True)
+            cstart = max(0, start - first_chunk * CHUNK_SIZE)
+            cend = min(len(chunk), end - first_chunk * CHUNK_SIZE + 1)
+            return chunk[cstart:cend]
+
+        chunks = await asyncio.gather(
+            *[
+                self.get_chunk(file_key, cidx, total_chunks, prefetch=(cidx == last_chunk))
+                for cidx in range(first_chunk, last_chunk + 1)
+            ]
+        )
         out = bytearray()
-        for cidx in range(first_chunk, last_chunk + 1):
-            chunk = await self.get_chunk(file_key, cidx, total_chunks, prefetch=(cidx == last_chunk))
+        for cidx, chunk in zip(range(first_chunk, last_chunk + 1), chunks):
             cstart = max(0, start - cidx * CHUNK_SIZE)
             cend = min(len(chunk), end - cidx * CHUNK_SIZE + 1)
             out.extend(chunk[cstart:cend])
@@ -757,7 +768,7 @@ class StreamingHTTPServer:
                                         break
                                 break
                             received += chunk_len
-                            if received > 2 * 1024 * 1024 * 1024:
+                            if received > max_put_bytes:
                                 await self._send_error(writer, 413, "Payload Too Large")
                                 return True
                             rem_chunk = chunk_len
@@ -1089,11 +1100,15 @@ class StreamingHTTPServer:
             content_len = 0 if total_size == 0 else (end - start + 1)
 
             status_line = "HTTP/1.1 206 Partial Content\r\n" if is_partial else "HTTP/1.1 200 OK\r\n"
+            etag = self._item_etag(meta)
+            lastmod = _http_date(meta.get("created_at"))
             resp_headers = [
                 status_line,
                 f"Content-Type: {ctype}\r\n",
                 f"Accept-Ranges: bytes\r\n",
                 f"Content-Length: {content_len}\r\n",
+                f"ETag: {etag}\r\n",
+                f"Last-Modified: {lastmod}\r\n",
             ]
             if is_partial:
                 resp_headers.append(f"Content-Range: bytes {start}-{end}/{total_size}\r\n")

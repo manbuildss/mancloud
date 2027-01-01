@@ -824,11 +824,11 @@ class TestTreeOpsRefcountAndAPI(BaseTGFSTestCase):
 
         # Refcounted tg_rm: deleting /src folder must NOT delete msg 555 because /dest/jee_notes.pdf still uses it
         fake = FakeTelegramClient()
-        res_rm_src = asyncio.run(tgfs.tg_rm("/src", client=fake, entity=123, cfg={}))
+        res_rm_src = asyncio.run(tgfs.tg_rm("/src", permanent=True, client=fake, entity=123, cfg={}))
         self.assertEqual(res_rm_src["msg_ids"], [])
 
         # Deleting /dest folder now drops refcount to 0 -> deletes msg 555
-        res_rm_dest = asyncio.run(tgfs.tg_rm("/dest", client=fake, entity=123, cfg={}))
+        res_rm_dest = asyncio.run(tgfs.tg_rm("/dest", permanent=True, client=fake, entity=123, cfg={}))
         self.assertEqual(res_rm_dest["msg_ids"], [555])
 
         # HTTP /api/rename, /api/move, /api/copy, /api/recent, /api/stats + WebDAV MOVE/COPY
@@ -1131,7 +1131,7 @@ class TestPowerUpgrades(BaseTGFSTestCase):
 
         patched_written: dict[str, str] = {}
 
-        async def _fake_tg_write(local_path: str, remote_path: str, tags=None, topic_id=None) -> dict:
+        async def _fake_tg_write(local_path: str, remote_path: str, tags=None, topic_id=None, **kwargs) -> dict:
             patched_written["text"] = Path(local_path).read_text(encoding="utf-8")
             patched_written["remote_path"] = remote_path
             return {"remote_path": remote_path, "msg_id": 203}
@@ -1293,6 +1293,177 @@ class TestFormatIntelligence(BaseTGFSTestCase):
                 await srv.stop()
 
         asyncio.run(_run())
+
+
+class TestPowerups(BaseTGFSTestCase):
+    """Tests for dedup, trash/restore, dirty tracking, patch encryption preservation, and parallel read_range."""
+
+    def test_tg_write_sha256_dedup_and_dirty_flag(self) -> None:
+        src1 = self.tmp_dir / "dup1.txt"
+        src2 = self.tmp_dir / "dup2.txt"
+        payload = b"dedup-content-" * 100
+        src1.write_bytes(payload)
+        src2.write_bytes(payload)
+
+        fake_client = FakeTelegramClient()
+        fake_entity = SimpleNamespace(id=999001)
+
+        async def fake_get_client():
+            return fake_client, {"channel_id": 999001}
+
+        async def fake_resolve_channel(client, cfg):
+            return fake_entity
+
+        with (
+            patch.object(tgfs, "get_client", side_effect=fake_get_client),
+            patch.object(tgfs, "resolve_channel", side_effect=fake_resolve_channel),
+        ):
+            r1 = asyncio.run(tgfs.tg_write(str(src1), "/docs/dup1.txt", encrypt=False))
+            self.assertFalse(r1.get("deduplicated", False))
+            msg_count_after_first = len(fake_client.messages)
+
+            r2 = asyncio.run(tgfs.tg_write(str(src2), "/docs/dup2.txt", encrypt=False))
+            self.assertTrue(r2.get("deduplicated", False))
+            self.assertEqual(r2["msg_ids"], r1["msg_ids"])
+            self.assertEqual(len(fake_client.messages), msg_count_after_first)
+
+            conn = tgfs.init_db()
+            try:
+                dirty_row = conn.execute(
+                    "SELECT dirty FROM sync_state WHERE id = 1"
+                ).fetchone()
+                self.assertEqual(dirty_row["dirty"], 1)
+            finally:
+                conn.close()
+
+    def test_dirty_flag_on_mkdir_tag_and_move(self) -> None:
+        conn = tgfs.init_db()
+        try:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z')",
+                ("/a.txt", 101, "[101]", "[5]", 5, "a" * 64),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        for fn in (
+            lambda: tgfs.db_mkdir("/folder1"),
+            lambda: tgfs.tg_tag("/a.txt", ["work"]),
+            lambda: tgfs.db_move("/a.txt", "/folder1"),
+        ):
+            conn = tgfs.init_db()
+            try:
+                conn.execute("UPDATE sync_state SET dirty = 0 WHERE id = 1")
+                conn.commit()
+            finally:
+                conn.close()
+
+            fn()
+            conn = tgfs.init_db()
+            try:
+                row = conn.execute("SELECT dirty FROM sync_state WHERE id = 1").fetchone()
+                self.assertEqual(row["dirty"], 1)
+            finally:
+                conn.close()
+
+    def test_trash_restore_and_empty_trash(self) -> None:
+        src = self.tmp_dir / "trash_me.txt"
+        src.write_bytes(b"trashable payload")
+        fake_client = FakeTelegramClient()
+        fake_entity = SimpleNamespace(id=999001)
+
+        async def fake_get_client():
+            return fake_client, {"channel_id": 999001}
+
+        async def fake_resolve_channel(client, cfg):
+            return fake_entity
+
+        with (
+            patch.object(tgfs, "get_client", side_effect=fake_get_client),
+            patch.object(tgfs, "resolve_channel", side_effect=fake_resolve_channel),
+        ):
+            w = asyncio.run(tgfs.tg_write(str(src), "/notes/trash_me.txt", encrypt=False))
+            msg_id = w["msg_id"]
+
+            soft = asyncio.run(tgfs.tg_rm("/notes/trash_me.txt", permanent=False, client=fake_client, entity=fake_entity, cfg={}))
+            self.assertEqual(soft["trashed"], "/notes/trash_me.txt")
+            self.assertIn(msg_id, fake_client.messages)
+            with self.assertRaises(FileNotFoundError):
+                tgfs.db_stat("/notes/trash_me.txt")
+
+            listed = tgfs.tg_trash_list()
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(listed[0]["remote_path"], "/notes/trash_me.txt")
+
+            restored = tgfs.tg_restore(listed[0]["id"])
+            self.assertEqual(restored["restored"], "/notes/trash_me.txt")
+            self.assertEqual(tgfs.db_stat("/notes/trash_me.txt")["msg_id"], msg_id)
+            self.assertEqual(tgfs.tg_trash_list(), [])
+
+            asyncio.run(tgfs.tg_rm("/notes/trash_me.txt", permanent=False, client=fake_client, entity=fake_entity, cfg={}))
+            purged = asyncio.run(tgfs.tg_empty_trash(client=fake_client, entity=fake_entity, cfg={}))
+            self.assertEqual(purged["purged_count"], 1)
+            self.assertEqual(tgfs.tg_trash_list(), [])
+            self.assertNotIn(msg_id, fake_client.messages)
+
+    def test_tg_patch_preserves_encryption(self) -> None:
+        conn = tgfs.init_db()
+        try:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z')",
+                ("/secret.txt", 201, "[201]", "[11]", 11, hashlib.sha256(b"hello world").hexdigest(), 1),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        class _FakeRT:
+            def __init__(self):
+                self.cache = self
+
+            async def ensure_connected(self):
+                return None
+
+            async def read_range(self, file_key: str, start: int, end: int, total_size: int) -> bytes:
+                return b"hello world"[start : end + 1]
+
+        captured: dict = {}
+
+        async def fake_tg_write(local_path: str, remote_path: str, **kwargs):
+            captured["encrypt"] = kwargs.get("encrypt")
+            return {"remote_path": remote_path, "sha256": "b" * 64, "size": 11}
+
+        with (
+            patch.object(tgfs, "get_stream_runtime", return_value=_FakeRT()),
+            patch.object(tgfs, "tg_write", side_effect=fake_tg_write),
+        ):
+            asyncio.run(
+                tgfs.tg_patch(
+                    "/secret.txt",
+                    mode="search_replace",
+                    old_text="world",
+                    new_text="ghost",
+                )
+            )
+        self.assertTrue(captured.get("encrypt"))
+
+    def test_parallel_read_range(self) -> None:
+        import tgfs_stream
+
+        chunk_sz = tgfs_stream.CHUNK_SIZE
+        data = bytes((i % 251) for i in range(chunk_sz * 2 + 500))
+
+        async def fetch_chunk(remote_path: str, chunk_idx: int) -> bytes:
+            start = chunk_idx * chunk_sz
+            return data[start : start + chunk_sz]
+
+        async def _run() -> bytes:
+            cache = tgfs_stream.BoundedLRUBlockCache(fetch_chunk, prefetch_ahead=0)
+            return await cache.read_range("/big.bin", 100, chunk_sz * 2 + 200, total_size=len(data))
+
+        out = asyncio.run(_run())
+        self.assertEqual(out, data[100 : chunk_sz * 2 + 201])
 
 
 if __name__ == "__main__":

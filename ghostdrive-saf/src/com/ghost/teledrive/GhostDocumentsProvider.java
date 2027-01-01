@@ -73,12 +73,40 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     private final java.util.concurrent.ExecutorService uploadExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(2);
 
+    private static final long LIST_CACHE_TTL_MS = 5000L;
+    private static final class ListCacheEntry {
+        final long expiresAt;
+        final JSONArray rows;
+        ListCacheEntry(long expiresAt, JSONArray rows) {
+            this.expiresAt = expiresAt;
+            this.rows = rows;
+        }
+    }
+    private final java.util.concurrent.ConcurrentHashMap<String, ListCacheEntry> listCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final android.util.LruCache<String, byte[]> thumbCache =
+            new android.util.LruCache<String, byte[]>(4 * 1024 * 1024) {
+                @Override
+                protected int sizeOf(String key, byte[] value) {
+                    return value != null ? value.length : 0;
+                }
+            };
+
     @Override
     public boolean onCreate() {
         ioThread = new HandlerThread("GhostProxyIO");
         ioThread.start();
         ioHandler = new Handler(ioThread.getLooper());
         return true;
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+            thumbCache.evictAll();
+            listCache.clear();
+        }
     }
 
     private String getBaseUrl() {
@@ -98,6 +126,11 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     }
 
     private void notifyPathAndParent(String docId) {
+        if (docId != null) {
+            listCache.remove(docId);
+            listCache.remove(parentOf(docId));
+            thumbCache.remove(docId);
+        }
         Context ctx = getContext();
         if (ctx == null) return;
         ctx.getContentResolver().notifyChange(
@@ -333,11 +366,19 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             throws FileNotFoundException {
         MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
         try {
-            String url = getBaseUrl() + "/api/list?prefix="
-                    + URLEncoder.encode(parentDocumentId, "UTF-8")
-                    + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
-            byte[] raw = httpGetBytes(url);
-            JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
+            long now = System.currentTimeMillis();
+            ListCacheEntry cached = listCache.get(parentDocumentId);
+            JSONArray arr;
+            if (cached != null && now < cached.expiresAt) {
+                arr = cached.rows;
+            } else {
+                String url = getBaseUrl() + "/api/list?prefix="
+                        + URLEncoder.encode(parentDocumentId, "UTF-8")
+                        + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
+                byte[] raw = httpGetBytes(url);
+                arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
+                listCache.put(parentDocumentId, new ListCacheEntry(now + LIST_CACHE_TTL_MS, arr));
+            }
             for (int i = 0; i < arr.length(); i++) {
                 addRow(result, arr.getJSONObject(i));
             }
@@ -424,9 +465,15 @@ public class GhostDocumentsProvider extends DocumentsProvider {
         }
         File tmp = null;
         try {
-            String url = getBaseUrl() + "/thumb" + encodePathSegments(documentId)
-                    + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
-            byte[] thumb = httpGetBytes(url);
+            byte[] thumb = thumbCache.get(documentId);
+            if (thumb == null) {
+                String url = getBaseUrl() + "/thumb" + encodePathSegments(documentId)
+                        + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+                thumb = httpGetBytes(url);
+                if (thumb != null && thumb.length > 0) {
+                    thumbCache.put(documentId, thumb);
+                }
+            }
             if (signal != null && signal.isCanceled()) {
                 throw new FileNotFoundException("Cancelled");
             }
