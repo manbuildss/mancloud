@@ -1305,6 +1305,7 @@ def _decode_bytes_preview(raw: bytes) -> tuple[str, str]:
     try:
         return raw.decode("utf-8"), "utf-8"
     except UnicodeDecodeError:
+        import base64
         return base64.b64encode(raw).decode("ascii"), "base64"
 
 
@@ -1360,7 +1361,7 @@ async def tg_read(
             collected = bytearray()
             while pos > 0 and collected.count(b"\n") <= n_lines:
                 start = max(0, pos - win)
-                chunk = await rt.cache.read_range(meta["remote_path"], total_size, start, pos - 1)
+                chunk = await rt.cache.read_range(meta["remote_path"], start, pos - 1, total_size)
                 collected = bytearray(chunk) + collected
                 pos = start
                 if len(collected) >= 2 * 1024 * 1024:
@@ -1395,7 +1396,7 @@ async def tg_read(
             step = 524288
             while pos < total_size and cur_line <= e_line:
                 end_pos = min(total_size - 1, pos + step - 1)
-                chunk = await rt.cache.read_range(meta["remote_path"], total_size, pos, end_pos)
+                chunk = await rt.cache.read_range(meta["remote_path"], pos, end_pos, total_size)
                 buf = rem + chunk
                 pos = end_pos + 1
                 parts = buf.split(b"\n")
@@ -1440,7 +1441,7 @@ async def tg_read(
             raw = b""
         else:
             end_byte = min(total_size - 1, off + req_len - 1)
-            raw = await rt.cache.read_range(meta["remote_path"], total_size, off, end_byte)
+            raw = await rt.cache.read_range(meta["remote_path"], off, end_byte, total_size)
         if dest_path:
             out = Path(dest_path).resolve()
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -1544,7 +1545,7 @@ async def tg_grep(
         step = 1024 * 1024
         while pos < tsize and len(matches) < max_matches:
             end_pos = min(tsize - 1, pos + step - 1)
-            chunk = await rt.cache.read_range(rpath, tsize, pos, end_pos)
+            chunk = await rt.cache.read_range(rpath, pos, end_pos, tsize)
             pos = end_pos + 1
             buf = rem + chunk
             parts = buf.split(b"\n")
@@ -1583,7 +1584,7 @@ async def tg_patch(
     tsize = int(meta.get("size") or 0)
     rt = get_stream_runtime()
     await rt.ensure_connected()
-    raw = await rt.cache.read_range(meta["remote_path"], tsize, 0, tsize - 1) if tsize > 0 else b""
+    raw = await rt.cache.read_range(meta["remote_path"], 0, tsize - 1, tsize) if tsize > 0 else b""
     text = raw.decode("utf-8")
 
     m = mode.strip().lower()
@@ -1611,7 +1612,6 @@ async def tg_patch(
         res = await tg_write(
             str(tmp_file),
             meta["remote_path"],
-            encrypt=bool(meta.get("encrypted", 1)),
             tags=tags,
             topic_id=meta.get("topic_id"),
         )
@@ -1837,7 +1837,8 @@ def _safe_tar_extract(tf: tarfile.TarFile, dest_base: Path) -> None:
             link_target = Path(member.linkname)
             if link_target.is_absolute():
                 continue
-            resolved_link = (target.parent / link_target).resolve()
+            base_dir = target.parent if member.issym() else dest_resolved
+            resolved_link = (base_dir / link_target).resolve()
             if resolved_link != dest_resolved and not resolved_link.is_relative_to(dest_resolved):
                 continue
         member.mode = member.mode & 0o777

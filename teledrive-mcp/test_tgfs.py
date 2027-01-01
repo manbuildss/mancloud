@@ -1108,6 +1108,56 @@ class TestPowerUpgrades(BaseTGFSTestCase):
 
         asyncio.run(run())
 
+    def test_tg_read_range_grep_and_patch(self) -> None:
+        from unittest import mock
+
+        content = b"line1 alpha\nline2 beta\nline3 gamma\nline4 delta\n"
+        with tgfs.closing(tgfs.init_db()) as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) "
+                "VALUES (?, 'file', ?, ?, ?, ?, ?, 0, '2027-01-01T00:00:00Z')",
+                ("/logs/app.log", 202, "[202]", f"[{len(content)}]", len(content), "deadbeef" * 8),
+            )
+            conn.commit()
+
+        class _FakeCache:
+            async def read_range(self, file_key: str, start: int, end: int, total_size: int) -> bytes:
+                return content[start : end + 1]
+
+        class _FakeRT:
+            cache = _FakeCache()
+            async def ensure_connected(self) -> None:
+                return None
+
+        patched_written: dict[str, str] = {}
+
+        async def _fake_tg_write(local_path: str, remote_path: str, tags=None, topic_id=None) -> dict:
+            patched_written["text"] = Path(local_path).read_text(encoding="utf-8")
+            patched_written["remote_path"] = remote_path
+            return {"remote_path": remote_path, "msg_id": 203}
+
+        async def _run() -> None:
+            with mock.patch.object(tgfs, "get_stream_runtime", return_value=_FakeRT()), \
+                 mock.patch.object(tgfs, "tg_write", side_effect=_fake_tg_write):
+                r_tail = await tgfs.tg_read("/logs/app.log", tail_lines=2)
+                self.assertEqual(r_tail["content"], "line3 gamma\nline4 delta")
+
+                r_lines = await tgfs.tg_read("/logs/app.log", start_line=2, end_line=3)
+                self.assertEqual(r_lines["content"], "line2 beta\nline3 gamma")
+
+                r_off = await tgfs.tg_read("/logs/app.log", offset=6, length=5)
+                self.assertEqual(r_off["content"], "alpha")
+
+                g = await tgfs.tg_grep("gamma", remote_path="/logs/app.log")
+                self.assertEqual(g["match_count"], 1)
+                self.assertEqual(g["matches"][0]["line"], 3)
+
+                p = await tgfs.tg_patch("/logs/app.log", mode="search_replace", old_text="beta", new_text="BETA")
+                self.assertEqual(p["patched_mode"], "search_replace")
+                self.assertIn("line2 BETA", patched_written["text"])
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

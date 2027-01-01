@@ -450,7 +450,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             boolean allowRead = mode.contains("r");
             boolean append = mode.contains("a");
             boolean truncate = mode.contains("t") || (!allowRead && !append);
-            return openWriteProxy(documentId, allowRead, truncate);
+            return openWriteProxy(documentId, allowRead, truncate, append);
         }
         try {
             String statUrl = getBaseUrl() + "/api/stat?path="
@@ -550,7 +550,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
         }
     }
 
-    private ParcelFileDescriptor openWriteProxy(String documentId, boolean allowRead, boolean truncate)
+    private ParcelFileDescriptor openWriteProxy(String documentId, boolean allowRead, boolean truncate, boolean append)
             throws FileNotFoundException {
         File tmp = null;
         RandomAccessFile raf = null;
@@ -565,6 +565,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 }
             }
             raf = new RandomAccessFile(tmp, "rw");
+            final long appendBase = append ? raf.length() : 0L;
             final File finalTmp = tmp;
             final RandomAccessFile finalRaf = raf;
             final String putUrl = getBaseUrl() + "/dav" + encodePathSegments(documentId)
@@ -598,7 +599,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                         @Override
                         public int onWrite(long offset, int size, byte[] data) throws ErrnoException {
                             try {
-                                finalRaf.seek(offset);
+                                finalRaf.seek(appendBase + offset);
                                 finalRaf.write(data, 0, size);
                                 return size;
                             } catch (IOException e) {
