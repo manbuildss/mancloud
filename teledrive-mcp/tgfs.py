@@ -73,7 +73,8 @@ def _zstd_bin() -> str | None:
     which_zstd = shutil.which("zstd")
     if which_zstd:
         return which_zstd
-    prefix_zstd = Path(os.environ.get("PREFIX", "/data/user/0/com.agy/files/usr")) / "bin" / "zstd"
+    prefix_dir = os.environ.get("PREFIX") or "/data/user/0/com.agy/files/usr"
+    prefix_zstd = Path(prefix_dir) / "bin" / "zstd"
     return str(prefix_zstd) if prefix_zstd.is_file() else None
 
 
@@ -84,7 +85,8 @@ def _zstd_compress(in_path: Path, out_path: Path) -> None:
         return
     try:
         from compression import zstd as py_zstd  # Python 3.14+ stdlib
-        out_path.write_bytes(py_zstd.compress(in_path.read_bytes()))
+        with in_path.open("rb") as fin, py_zstd.open(out_path, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1024 * 1024)
         return
     except ImportError:
         pass
@@ -107,7 +109,8 @@ def _zstd_decompress(in_path: Path, out_path: Path) -> None:
         return
     try:
         from compression import zstd as py_zstd  # Python 3.14+ stdlib
-        out_path.write_bytes(py_zstd.decompress(in_path.read_bytes()))
+        with py_zstd.open(in_path, "rb") as fin, out_path.open("wb") as fout:
+            shutil.copyfileobj(fin, fout, 1024 * 1024)
         return
     except ImportError:
         pass
@@ -178,6 +181,73 @@ def get_vault_aesgcm() -> AESGCM:
     return _VAULT_CACHE[3]
 
 
+def _derive_backup_key(passphrase: str, salt: bytes) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=310000,
+    )
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+def tg_backup_key(passphrase: str, out_path: str | None = None) -> dict:
+    """Export the 32-byte .vault_key encrypted with a user passphrase (PBKDF2-SHA256 + AES-256-GCM)."""
+    if not passphrase or len(passphrase) < 6:
+        raise ValueError("Passphrase must be at least 6 characters")
+    key = get_vault_key()
+    salt = secrets.token_bytes(16)
+    nonce = secrets.token_bytes(12)
+    wrap_key = _derive_backup_key(passphrase, salt)
+    ct = AESGCM(wrap_key).encrypt(nonce, key, b"tgfs-vault-key-v1")
+    payload = {
+        "format": "tgfs-vault-key-v1",
+        "kdf": "pbkdf2-sha256",
+        "iterations": 310000,
+        "salt": salt.hex(),
+        "nonce": nonce.hex(),
+        "ciphertext": ct.hex(),
+        "fingerprint": hashlib.sha256(key).hexdigest()[:12],
+    }
+    if out_path:
+        dest = Path(out_path).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(payload, indent=2) + "\n")
+        os.chmod(dest, 0o600)
+        return {"saved_to": str(dest), "fingerprint": payload["fingerprint"]}
+    return payload
+
+
+def tg_restore_key(passphrase: str, source: str | dict) -> dict:
+    """Restore .vault_key from a passphrase-encrypted tgfs-vault-key-v1 JSON file or dict."""
+    global _VAULT_CACHE
+    if isinstance(source, str):
+        p = Path(source).expanduser()
+        data = json.loads(p.read_text()) if p.exists() else json.loads(source)
+    else:
+        data = source
+    if data.get("format") != "tgfs-vault-key-v1":
+        raise ValueError("Unsupported key backup format")
+    salt = bytes.fromhex(data["salt"])
+    nonce = bytes.fromhex(data["nonce"])
+    ct = bytes.fromhex(data["ciphertext"])
+    wrap_key = _derive_backup_key(passphrase, salt)
+    key = AESGCM(wrap_key).decrypt(nonce, ct, b"tgfs-vault-key-v1")
+    if len(key) != 32:
+        raise ValueError("Invalid restored key length")
+    VAULT_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(VAULT_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, (key.hex() + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
+    _VAULT_CACHE = (VAULT_KEY_PATH, VAULT_KEY_PATH.stat().st_mtime_ns, key, AESGCM(key))
+    return {"restored_to": str(VAULT_KEY_PATH), "fingerprint": hashlib.sha256(key).hexdigest()[:12]}
+
+
 def init_db() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     existed = DB_PATH.exists()
@@ -236,6 +306,17 @@ def init_db() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sync_state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            revision INTEGER NOT NULL DEFAULT 0,
+            dirty INTEGER NOT NULL DEFAULT 0,
+            last_pushed_at TEXT DEFAULT ''
+        )
+        """
+    )
+    conn.execute("INSERT OR IGNORE INTO sync_state (id, revision, dirty, last_pushed_at) VALUES (1, 0, 0, '')")
     try:
         has_fts5 = bool(
             conn.execute("SELECT sqlite_compileoption_used('ENABLE_FTS5')").fetchone()[0]
@@ -1220,19 +1301,322 @@ async def tg_write(
             await client.disconnect()
 
 
-async def tg_read(remote_path: str, dest_path: str) -> dict:
+def _decode_bytes_preview(raw: bytes) -> tuple[str, str]:
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        return base64.b64encode(raw).decode("ascii"), "base64"
+
+
+async def tg_read(
+    remote_path: str,
+    dest_path: str | None = None,
+    offset: int | None = None,
+    length: int | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    tail_lines: int | None = None,
+    inner_path: str | None = None,
+    decrypt: bool = True,
+) -> dict:
     meta = db_stat(remote_path)
     msg_ids = _parse_msg_ids(meta)
     if meta["kind"] != "file" or not msg_ids:
         raise ValueError(f"Not a downloadable file: {remote_path}")
+    total_size = int(meta.get("size") or 0)
+
+    if inner_path:
+        rt = get_stream_runtime()
+        await rt.ensure_connected()
+        loop = asyncio.get_running_loop()
+        stream_io = RangeStreamIO(loop, rt.cache, meta["remote_path"], total_size)
+        if dest_path:
+            return await asyncio.to_thread(zip_extract_from_stream, stream_io, inner_path, Path(dest_path).resolve())
+        import zipfile as _zipfile
+        def _read_inner() -> bytes:
+            with _zipfile.ZipFile(stream_io, "r") as zf:
+                with zf.open(inner_path, "r") as fin:
+                    return fin.read(262144)
+        raw = await asyncio.to_thread(_read_inner)
+        content, enc = _decode_bytes_preview(raw)
+        return {
+            "remote_path": meta["remote_path"],
+            "inner_path": inner_path,
+            "bytes_read": len(raw),
+            "encoding": enc,
+            "content": content,
+        }
+
+    is_range = any(v is not None for v in (offset, length, start_line, end_line, tail_lines)) or dest_path is None
+    if is_range:
+        rt = get_stream_runtime()
+        await rt.ensure_connected()
+        inline_cap = 262144  # 256 KiB safe inline cap
+
+        if tail_lines is not None:
+            n_lines = max(1, int(tail_lines))
+            win = 131072
+            pos = total_size
+            collected = bytearray()
+            while pos > 0 and collected.count(b"\n") <= n_lines:
+                start = max(0, pos - win)
+                chunk = await rt.cache.read_range(meta["remote_path"], total_size, start, pos - 1)
+                collected = bytearray(chunk) + collected
+                pos = start
+                if len(collected) >= 2 * 1024 * 1024:
+                    break
+            lines = bytes(collected).splitlines()
+            selected = b"\n".join(lines[-n_lines:])
+            if dest_path:
+                out = Path(dest_path).resolve()
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(selected)
+                return {"remote_path": meta["remote_path"], "dest_path": str(out), "bytes": len(selected)}
+            content, enc = _decode_bytes_preview(selected[:inline_cap])
+            return {
+                "remote_path": meta["remote_path"],
+                "total_size": total_size,
+                "bytes_read": len(selected[:inline_cap]),
+                "lines_returned": min(n_lines, len(lines)),
+                "encoding": enc,
+                "content": content,
+                "has_more": pos > 0 or len(selected) > inline_cap,
+            }
+
+        if start_line is not None or end_line is not None:
+            s_line = max(1, int(start_line or 1))
+            e_line = int(end_line) if end_line is not None else s_line + 199
+            if e_line < s_line:
+                raise ValueError("end_line must be >= start_line")
+            cur_line = 1
+            out_lines: list[bytes] = []
+            pos = 0
+            rem = b""
+            step = 524288
+            while pos < total_size and cur_line <= e_line:
+                end_pos = min(total_size - 1, pos + step - 1)
+                chunk = await rt.cache.read_range(meta["remote_path"], total_size, pos, end_pos)
+                buf = rem + chunk
+                pos = end_pos + 1
+                parts = buf.split(b"\n")
+                if pos < total_size:
+                    rem = parts.pop()
+                else:
+                    rem = b""
+                for ln in parts:
+                    if s_line <= cur_line <= e_line:
+                        out_lines.append(ln)
+                    cur_line += 1
+                    if cur_line > e_line:
+                        break
+            if pos >= total_size and rem and s_line <= cur_line <= e_line:
+                out_lines.append(rem)
+            selected = b"\n".join(out_lines)
+            if dest_path:
+                out = Path(dest_path).resolve()
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(selected)
+                return {"remote_path": meta["remote_path"], "dest_path": str(out), "bytes": len(selected)}
+            content, enc = _decode_bytes_preview(selected[:inline_cap])
+            return {
+                "remote_path": meta["remote_path"],
+                "total_size": total_size,
+                "start_line": s_line,
+                "end_line": min(e_line, s_line + len(out_lines) - 1) if out_lines else s_line - 1,
+                "bytes_read": len(selected[:inline_cap]),
+                "encoding": enc,
+                "content": content,
+                "has_more": pos < total_size or len(selected) > inline_cap,
+            }
+
+        # Byte offset / length
+        off = int(offset or 0)
+        if off < 0:
+            off = max(0, total_size + off)
+        req_len = int(length) if length is not None else (inline_cap if dest_path is None else max(0, total_size - off))
+        if dest_path is None:
+            req_len = min(req_len, inline_cap)
+        if total_size == 0 or req_len <= 0 or off >= total_size:
+            raw = b""
+        else:
+            end_byte = min(total_size - 1, off + req_len - 1)
+            raw = await rt.cache.read_range(meta["remote_path"], total_size, off, end_byte)
+        if dest_path:
+            out = Path(dest_path).resolve()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(raw)
+            return {"remote_path": meta["remote_path"], "dest_path": str(out), "bytes": len(raw)}
+        content, enc = _decode_bytes_preview(raw)
+        return {
+            "remote_path": meta["remote_path"],
+            "total_size": total_size,
+            "offset": off,
+            "bytes_read": len(raw),
+            "encoding": enc,
+            "content": content,
+            "has_more": (off + len(raw)) < total_size,
+        }
+
+    # Full file download to dest_path
     client, cfg = await get_client()
     try:
         entity = await resolve_channel(client, cfg)
         out = Path(dest_path).resolve()
-        await download_file_parts(client, entity, msg_ids, out)
-        return {"remote_path": meta["remote_path"], "dest_path": str(out), "bytes": out.stat().st_size}
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if decrypt and meta.get("encrypted"):
+            with tempfile.TemporaryDirectory(prefix="tg-read-") as tmp:
+                enc_dl = Path(tmp) / "enc.bin"
+                await download_file_parts(client, entity, msg_ids, enc_dl)
+                decrypt_file(enc_dl, out)
+        else:
+            await download_file_parts(client, entity, msg_ids, out)
+        return {"remote_path": meta["remote_path"], "dest_path": str(out), "bytes": out.stat().st_size, "decrypted": bool(decrypt and meta.get("encrypted"))}
     finally:
         await client.disconnect()
+
+
+async def tg_grep(
+    pattern: str,
+    remote_path: str | None = None,
+    prefix: str = "/",
+    regex: bool = False,
+    ignore_case: bool = False,
+    max_matches: int = 50,
+    max_scan_mb: int = 64,
+) -> dict:
+    """Search text content inside remote TGFS files or .zip archives using Range reads."""
+    import re as _re
+    flags = _re.IGNORECASE if ignore_case else 0
+    rx = _re.compile(pattern if regex else _re.escape(pattern), flags)
+
+    if remote_path:
+        targets = [db_stat(remote_path)]
+    else:
+        targets = [
+            it for it in db_ls(prefix)
+            if it.get("kind") == "file"
+            and int(it.get("size") or 0) <= max_scan_mb * 1024 * 1024
+            and Path(it["remote_path"].removesuffix(".enc")).suffix.lower() not in (IMAGE_EXTS | VIDEO_EXTS | {".zst", ".apk", ".db"})
+        ]
+
+    rt = get_stream_runtime()
+    await rt.ensure_connected()
+    matches: list[dict] = []
+    scanned_files = 0
+    for item in targets:
+        if len(matches) >= max_matches:
+            break
+        rpath = item["remote_path"]
+        tsize = int(item.get("size") or 0)
+        if tsize <= 0:
+            continue
+        scanned_files += 1
+        clean_name = rpath.removesuffix(".enc").lower()
+        if clean_name.endswith(".zip"):
+            import zipfile as _zipfile
+            loop = asyncio.get_running_loop()
+            sio = RangeStreamIO(loop, rt.cache, rpath, tsize)
+            def _scan_zip() -> list[dict]:
+                found: list[dict] = []
+                with _zipfile.ZipFile(sio, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.file_size > max_scan_mb * 1024 * 1024:
+                            continue
+                        if Path(info.filename).suffix.lower() in (IMAGE_EXTS | VIDEO_EXTS | {".png", ".jpg", ".so", ".apk"}):
+                            continue
+                        with zf.open(info, "r") as fin:
+                            for lno, raw_ln in enumerate(fin, 1):
+                                text_ln = raw_ln.decode("utf-8", errors="ignore").rstrip("\r\n")
+                                if rx.search(text_ln):
+                                    found.append({"remote_path": rpath, "inner_path": info.filename, "line": lno, "text": text_ln[:300]})
+                                    if len(found) + len(matches) >= max_matches:
+                                        return found
+                return found
+            try:
+                matches.extend(await asyncio.to_thread(_scan_zip))
+            except Exception:
+                pass
+            continue
+
+        pos = 0
+        rem = b""
+        line_no = 1
+        step = 1024 * 1024
+        while pos < tsize and len(matches) < max_matches:
+            end_pos = min(tsize - 1, pos + step - 1)
+            chunk = await rt.cache.read_range(rpath, tsize, pos, end_pos)
+            pos = end_pos + 1
+            buf = rem + chunk
+            parts = buf.split(b"\n")
+            rem = parts.pop() if pos < tsize else b""
+            for raw_ln in parts:
+                text_ln = raw_ln.decode("utf-8", errors="ignore").rstrip("\r")
+                if rx.search(text_ln):
+                    matches.append({"remote_path": rpath, "line": line_no, "text": text_ln[:300]})
+                    if len(matches) >= max_matches:
+                        break
+                line_no += 1
+        if rem and len(matches) < max_matches:
+            text_ln = rem.decode("utf-8", errors="ignore").rstrip("\r")
+            if rx.search(text_ln):
+                matches.append({"remote_path": rpath, "line": line_no, "text": text_ln[:300]})
+
+    return {"pattern": pattern, "scanned_files": scanned_files, "match_count": len(matches), "matches": matches}
+
+
+async def tg_patch(
+    remote_path: str,
+    mode: str = "search_replace",
+    old_text: str | None = None,
+    new_text: str = "",
+    start_line: int | None = None,
+    end_line: int | None = None,
+    append_text: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict:
+    """Safely patch or append to a remote TGFS file with optional SHA-256 optimistic concurrency check."""
+    meta = db_stat(remote_path)
+    if meta["kind"] != "file":
+        raise ValueError(f"Not a patchable file: {remote_path}")
+    if expected_sha256 and meta.get("sha256") != expected_sha256:
+        raise ValueError(f"SHA-256 conflict: expected {expected_sha256}, actual {meta.get('sha256')}")
+    tsize = int(meta.get("size") or 0)
+    rt = get_stream_runtime()
+    await rt.ensure_connected()
+    raw = await rt.cache.read_range(meta["remote_path"], tsize, 0, tsize - 1) if tsize > 0 else b""
+    text = raw.decode("utf-8")
+
+    m = mode.strip().lower()
+    if m == "search_replace":
+        if not old_text or old_text not in text:
+            raise ValueError("old_text not found in remote file")
+        updated = text.replace(old_text, new_text, 1)
+    elif m == "replace_lines":
+        if start_line is None or end_line is None or start_line < 1 or end_line < start_line:
+            raise ValueError("Valid start_line and end_line required for replace_lines")
+        lines = text.splitlines(keepends=True)
+        repl = [new_text if new_text.endswith("\n") or not lines else new_text + "\n"] if new_text else []
+        lines[start_line - 1 : end_line] = repl
+        updated = "".join(lines)
+    elif m == "append":
+        add = append_text if append_text is not None else new_text
+        updated = text + add
+    else:
+        raise ValueError(f"Invalid patch mode: {mode!r}")
+
+    with tempfile.TemporaryDirectory(prefix="tg-patch-") as tmp:
+        tmp_file = Path(tmp) / (Path(meta["remote_path"].removesuffix(".enc")).name or "patched.txt")
+        tmp_file.write_text(updated, encoding="utf-8")
+        tags = json.loads(meta.get("tags") or "[]")
+        res = await tg_write(
+            str(tmp_file),
+            meta["remote_path"],
+            encrypt=bool(meta.get("encrypted", 1)),
+            tags=tags,
+            topic_id=meta.get("topic_id"),
+        )
+    res["patched_mode"] = m
+    return res
 
 
 async def tg_rm(
@@ -1318,43 +1702,65 @@ async def tg_offload(
     with tempfile.TemporaryDirectory(prefix="tg-offload-") as tmp:
         tmp_dir = Path(tmp)
         packed = tmp_dir / f"{base}.{ext}"
-        if fmt == "zip":
-            with _zipfile.ZipFile(packed, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
-                if is_dir:
-                    zf.writestr(f"{base}/", b"")
-                    for item in sorted(src.rglob("*")):
-                        rel = (Path(base) / item.relative_to(src)).as_posix()
-                        if item.is_dir():
-                            zf.writestr(f"{rel}/", b"")
-                        elif item.is_file():
-                            zf.write(item, arcname=rel)
-                else:
-                    zf.write(src, arcname=base)
-            with _zipfile.ZipFile(packed, "r") as zf:
-                archive_entries = [n for n in zf.namelist() if not n.endswith("/")][:500]
-        elif is_dir:
-            import tarfile as _tarfile
-            raw_tar = tmp_dir / f"{base}.tar"
-            with _tarfile.open(raw_tar, "w:") as tf:
-                tf.add(src, arcname=base)
-            _zstd_compress(raw_tar, packed)
-        else:
-            _zstd_compress(src, packed)
-
-        plain_sha = sha256_file(packed)
-        plain_size = packed.stat().st_size
-        upload_src = packed
-        if encrypt:
-            upload_src = tmp_dir / remote_name
-            encrypt_file(packed, upload_src)
-
-        client, cfg = await get_client()
         try:
-            entity = await resolve_channel(client, cfg)
-            resolved_topic = resolve_topic_id(remote_path, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
-            msg_ids, part_sizes = await upload_file_parts(client, entity, upload_src, remote_path, topic_id=resolved_topic)
-        finally:
-            await client.disconnect()
+            if fmt == "zip":
+                with _zipfile.ZipFile(packed, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
+                    if is_dir:
+                        zf.writestr(f"{base}/", b"")
+                        for item in sorted(src.rglob("*")):
+                            rel = (Path(base) / item.relative_to(src)).as_posix()
+                            if item.is_symlink():
+                                continue
+                            st_mode = item.lstat().st_mode
+                            if item.is_dir():
+                                zi = _zipfile.ZipInfo(f"{rel}/")
+                                zi.external_attr = (st_mode & 0xFFFF) << 16
+                                zf.writestr(zi, b"")
+                            elif item.is_file():
+                                zi = _zipfile.ZipInfo.from_file(item, arcname=rel)
+                                zi.compress_type = _zipfile.ZIP_DEFLATED
+                                zi.external_attr = (st_mode & 0xFFFF) << 16
+                                with item.open("rb") as fin:
+                                    zf.writestr(zi, fin.read())
+                    else:
+                        zi = _zipfile.ZipInfo.from_file(src, arcname=base)
+                        zi.compress_type = _zipfile.ZIP_DEFLATED
+                        zi.external_attr = (src.stat().st_mode & 0xFFFF) << 16
+                        with src.open("rb") as fin:
+                            zf.writestr(zi, fin.read())
+                with _zipfile.ZipFile(packed, "r") as zf:
+                    archive_entries = [n for n in zf.namelist() if not n.endswith("/")][:500]
+            elif is_dir:
+                import tarfile as _tarfile
+                raw_tar = tmp_dir / f"{base}.tar"
+                with _tarfile.open(raw_tar, "w:") as tf:
+                    tf.add(src, arcname=base)
+                with _tarfile.open(raw_tar, "r:") as tf:
+                    archive_entries = [m.name for m in tf.getmembers() if m.isfile()][:500]
+                _zstd_compress(raw_tar, packed)
+                raw_tar.unlink(missing_ok=True)
+            else:
+                _zstd_compress(src, packed)
+
+            plain_sha = sha256_file(packed)
+            plain_size = packed.stat().st_size
+            upload_src = packed
+            if encrypt:
+                upload_src = tmp_dir / remote_name
+                encrypt_file(packed, upload_src)
+                packed.unlink(missing_ok=True)
+
+            client, cfg = await get_client()
+            try:
+                entity = await resolve_channel(client, cfg)
+                resolved_topic = resolve_topic_id(remote_path, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
+                msg_ids, part_sizes = await upload_file_parts(client, entity, upload_src, remote_path, topic_id=resolved_topic)
+            finally:
+                await client.disconnect()
+        except Exception:
+            if thumb_path_str:
+                Path(thumb_path_str).unlink(missing_ok=True)
+            raise
 
         now = datetime.now(timezone.utc).isoformat()
         with closing(init_db()) as conn:
@@ -1380,6 +1786,7 @@ async def tg_offload(
                     now,
                 ),
             )
+            conn.execute("UPDATE sync_state SET revision = revision + 1, dirty = 1 WHERE id = 1")
             conn.commit()
         _invalidate_stream_cache(remote_path)
 
@@ -1418,6 +1825,25 @@ def _safe_filename(name: str, label: str = "original_name") -> str:
     return name
 
 
+def _safe_tar_extract(tf: tarfile.TarFile, dest_base: Path) -> None:
+    dest_resolved = dest_base.resolve()
+    for member in tf.getmembers():
+        if member.isdev() or member.isfifo():
+            continue
+        target = (dest_resolved / member.name).resolve()
+        if target != dest_resolved and not target.is_relative_to(dest_resolved):
+            raise ValueError(f"Unsafe tar member path: {member.name}")
+        if member.issym() or member.islnk():
+            link_target = Path(member.linkname)
+            if link_target.is_absolute():
+                continue
+            resolved_link = (target.parent / link_target).resolve()
+            if resolved_link != dest_resolved and not resolved_link.is_relative_to(dest_resolved):
+                continue
+        member.mode = member.mode & 0o777
+        tf.extract(member, path=dest_resolved, set_attrs=True)
+
+
 async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
     stub_file = Path(stub_path).resolve()
     if not stub_file.is_file():
@@ -1446,6 +1872,7 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         if stub.get("encrypted"):
             archive_path = tmp_dir / "decrypted.bin"
             decrypt_file(dl_path, archive_path)
+            dl_path.unlink(missing_ok=True)
 
         actual_sha = sha256_file(archive_path)
         if actual_sha != stub["sha256"]:
@@ -1460,11 +1887,18 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
                     if target != dest_resolved and not target.is_relative_to(dest_resolved):
                         raise ValueError(f"Unsafe zip member path: {member.filename}")
                 zf.extractall(dest_resolved)
+                for member in zf.infolist():
+                    unix_mode = (member.external_attr >> 16) & 0o777
+                    if unix_mode and not member.is_dir():
+                        t = (dest_resolved / member.filename).resolve()
+                        if t.is_file():
+                            os.chmod(t, unix_mode)
         elif stub.get("is_dir"):
             raw_tar = tmp_dir / "restored.tar"
             _zstd_decompress(archive_path, raw_tar)
+            archive_path.unlink(missing_ok=True)
             with tarfile.open(raw_tar, "r:") as tf:
-                tf.extractall(path=dest_base, filter="data")
+                _safe_tar_extract(tf, dest_base)
         else:
             out_file = dest_base / safe_name
             _zstd_decompress(archive_path, out_file)
@@ -1479,7 +1913,9 @@ async def tg_sync_index(direction: str = "push") -> dict:
         raise ValueError(f"Invalid sync direction: {direction!r}. Expected 'push' or 'pull'.")
 
     if mode == "push":
-        init_db().close()
+        with closing(init_db()) as conn:
+            row = conn.execute("SELECT revision FROM sync_state WHERE id = 1").fetchone()
+            rev = int(row["revision"]) if row else 0
         with tempfile.TemporaryDirectory(prefix="tg-sync-") as tmp:
             tmp_dir = Path(tmp)
             db_copy = tmp_dir / "tgfs.db"
@@ -1501,16 +1937,39 @@ async def tg_sync_index(direction: str = "push") -> dict:
             client, cfg = await get_client()
             try:
                 entity = await resolve_channel(client, cfg)
+                caption = f"{SNAPSHOT_CAPTION} rev={rev}"
                 msg = await with_flood_retry(
-                    client.send_file, entity, str(enc_path), caption=SNAPSHOT_CAPTION, force_document=True
+                    client.send_file, entity, str(enc_path), caption=caption, force_document=True
                 )
                 await with_flood_retry(client.pin_message, entity, msg.id, notify=False)
+                pinned = await with_flood_retry(
+                    client.get_messages, entity, filter=InputMessagesFilterPinned(), limit=20
+                )
+                old_snaps = sorted(
+                    [
+                        m for m in (pinned or [])
+                        if m.id != msg.id and (getattr(m, "message", "") or "").strip().startswith(SNAPSHOT_CAPTION)
+                    ],
+                    key=lambda m: m.id,
+                    reverse=True,
+                )
+                for stale in old_snaps[2:]:
+                    try:
+                        await with_flood_retry(client.unpin_message, entity, stale.id)
+                    except Exception:
+                        pass
             finally:
                 await client.disconnect()
+
+            now = datetime.now(timezone.utc).isoformat()
+            with closing(init_db()) as conn:
+                conn.execute("UPDATE sync_state SET dirty = 0, last_pushed_at = ? WHERE id = 1", (now,))
+                conn.commit()
 
             return {
                 "direction": "push",
                 "msg_id": msg.id,
+                "revision": rev,
                 "pinned": True,
                 "size": enc_size,
                 "sha256": sha,
@@ -1523,10 +1982,15 @@ async def tg_sync_index(direction: str = "push") -> dict:
         pinned = await with_flood_retry(
             client.get_messages, entity, filter=InputMessagesFilterPinned(), limit=20
         )
-        snap_msg = next(
-            (m for m in (pinned or []) if (getattr(m, "message", "") or "").strip() == SNAPSHOT_CAPTION and m.media),
-            None,
+        snap_msgs = sorted(
+            [
+                m for m in (pinned or [])
+                if (getattr(m, "message", "") or "").strip().startswith(SNAPSHOT_CAPTION) and m.media
+            ],
+            key=lambda m: m.id,
+            reverse=True,
         )
+        snap_msg = snap_msgs[0] if snap_msgs else None
         if snap_msg is None:
             raise FileNotFoundError(f"No pinned {SNAPSHOT_CAPTION} found in channel")
 
@@ -1904,16 +2368,20 @@ async def tg_stream_extract(remote_path: str, inner_path: str, dest_path: str) -
 TOOLS = [
     {"name": "tg_ls", "description": "List files and folders in TGFS Telegram workspace.", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}}}},
     {"name": "tg_stat", "description": "Get metadata for a remote path.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
-    {"name": "tg_search", "description": "Full-text search (FTS5) across remote_path, tags, and zip archive_entries in TGFS.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "tg_search", "description": "Full-text search (FTS5) across remote_path, tags, and archive_entries in TGFS.", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "tg_tag", "description": "Attach or replace searchable tags on an indexed TGFS file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["remote_path", "tags"]}},
     {"name": "tg_preview", "description": "Return micro-thumbnail URL, media metadata (ffprobe/Pillow), tags, topic_id, and archive entries without downloading the full file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
-    {"name": "tg_read", "description": "Download a remote file from Telegram to local disk.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "dest_path": {"type": "string"}}, "required": ["remote_path", "dest_path"]}},
+    {"name": "tg_read", "description": "Read a remote file (full decrypting download, or fast partial byte/line/tail_lines/inner_path read without downloading the whole file).", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "dest_path": {"type": "string"}, "offset": {"type": "integer"}, "length": {"type": "integer"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "tail_lines": {"type": "integer"}, "inner_path": {"type": "string"}, "decrypt": {"type": "boolean", "default": True}}, "required": ["remote_path"]}},
+    {"name": "tg_grep", "description": "Search text/regex inside remote TGFS files or .zip archives using Range reads.", "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string"}, "remote_path": {"type": "string"}, "prefix": {"type": "string", "default": "/"}, "regex": {"type": "boolean", "default": False}, "ignore_case": {"type": "boolean", "default": False}, "max_matches": {"type": "integer", "default": 50}, "max_scan_mb": {"type": "integer", "default": 64}}, "required": ["pattern"]}},
+    {"name": "tg_patch", "description": "Safely patch or append to a remote TGFS file with optional SHA-256 optimistic concurrency check.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "mode": {"type": "string", "enum": ["search_replace", "replace_lines", "append"], "default": "search_replace"}, "old_text": {"type": "string"}, "new_text": {"type": "string", "default": ""}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "append_text": {"type": "string"}, "expected_sha256": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_write", "description": "Upload a local file directly to Telegram.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path", "remote_path"]}},
     {"name": "tg_mkdir", "description": "Create a virtual folder in TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_rm", "description": "Delete a file from Telegram and TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_offload", "description": "Compress (zstd or seekable zip), AES-256-GCM encrypt, upload to Telegram, replace local file/folder with .tgstub pointer, and free phone storage.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_dir": {"type": "string", "default": "/vault"}, "encrypt": {"type": "boolean", "default": True}, "keep_local": {"type": "boolean", "default": False}, "archive_format": {"type": "string", "enum": ["zst", "zip"], "default": "zst"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path"]}},
     {"name": "tg_hydrate", "description": "Restore a .tgstub pointer back to local disk with SHA-256 verification and AES-256-GCM decryption.", "inputSchema": {"type": "object", "properties": {"stub_path": {"type": "string"}, "target_dir": {"type": "string"}}, "required": ["stub_path"]}},
     {"name": "tg_sync_index", "description": "Push (compress, encrypt, upload & pin) or pull (restore from latest pinned snapshot) the local tgfs.db index.", "inputSchema": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["push", "pull"], "default": "push"}}}},
+    {"name": "tg_backup_key", "description": "Export passphrase-encrypted .vault_key backup JSON for safe recovery.", "inputSchema": {"type": "object", "properties": {"passphrase": {"type": "string"}, "out_path": {"type": "string"}}, "required": ["passphrase"]}},
+    {"name": "tg_restore_key", "description": "Restore .vault_key from a passphrase-encrypted tgfs-vault-key-v1 backup JSON.", "inputSchema": {"type": "object", "properties": {"passphrase": {"type": "string"}, "source": {"type": "string"}}, "required": ["passphrase", "source"]}},
     {"name": "tg_stream_url", "description": "Start the live TGFS2 decrypting HTTP Range server (127.0.0.1:8091) on demand and return a token-protected stream URL for VLC/Chrome.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "open_player": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
     {"name": "tg_stream_list", "description": "List entries inside a remote .zip or .zip.enc archive using HTTP Range reads without downloading the whole file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_stream_extract", "description": "Extract a single file from a remote .zip or .zip.enc archive using Range reads without downloading the whole archive.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "inner_path": {"type": "string"}, "dest_path": {"type": "string"}}, "required": ["remote_path", "inner_path", "dest_path"]}},
@@ -1937,7 +2405,7 @@ async def run_mcp():
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             try:
                 if method == "initialize":
-                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.4.0"}}}
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.5.0"}}}
                 elif method == "tools/list":
                     resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
                 elif method == "tools/call":
@@ -1954,7 +2422,38 @@ async def run_mcp():
                     elif name == "tg_preview":
                         out = await tg_preview(a["remote_path"])
                     elif name == "tg_read":
-                        out = await tg_read(a["remote_path"], a["dest_path"])
+                        out = await tg_read(
+                            a["remote_path"],
+                            dest_path=a.get("dest_path"),
+                            offset=a.get("offset"),
+                            length=a.get("length"),
+                            start_line=a.get("start_line"),
+                            end_line=a.get("end_line"),
+                            tail_lines=a.get("tail_lines"),
+                            inner_path=a.get("inner_path"),
+                            decrypt=bool(a.get("decrypt", True)),
+                        )
+                    elif name == "tg_grep":
+                        out = await tg_grep(
+                            a["pattern"],
+                            remote_path=a.get("remote_path"),
+                            prefix=a.get("prefix", "/"),
+                            regex=bool(a.get("regex", False)),
+                            ignore_case=bool(a.get("ignore_case", False)),
+                            max_matches=int(a.get("max_matches", 50)),
+                            max_scan_mb=int(a.get("max_scan_mb", 64)),
+                        )
+                    elif name == "tg_patch":
+                        out = await tg_patch(
+                            a["remote_path"],
+                            mode=a.get("mode", "search_replace"),
+                            old_text=a.get("old_text"),
+                            new_text=a.get("new_text", ""),
+                            start_line=a.get("start_line"),
+                            end_line=a.get("end_line"),
+                            append_text=a.get("append_text"),
+                            expected_sha256=a.get("expected_sha256"),
+                        )
                     elif name == "tg_write":
                         out = await tg_write(a["local_path"], a["remote_path"], tags=a.get("tags"), topic_id=a.get("topic_id"))
                     elif name == "tg_mkdir":
@@ -1967,6 +2466,10 @@ async def run_mcp():
                         out = await tg_hydrate(a["stub_path"], a.get("target_dir"))
                     elif name == "tg_sync_index":
                         out = await tg_sync_index(a.get("direction") or a.get("action") or "push")
+                    elif name == "tg_backup_key":
+                        out = tg_backup_key(a["passphrase"], out_path=a.get("out_path"))
+                    elif name == "tg_restore_key":
+                        out = tg_restore_key(a["passphrase"], a["source"])
                     elif name == "tg_stream_url":
                         out = await tg_stream_url(a["remote_path"], open_player=bool(a.get("open_player", False)))
                     elif name == "tg_stream_list":

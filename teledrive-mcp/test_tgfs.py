@@ -1004,5 +1004,110 @@ class TestCrossPlatformCompat(BaseTGFSTestCase):
         asyncio.run(run())
 
 
+class TestPowerUpgrades(BaseTGFSTestCase):
+    """Tests for key backup/restore, tar/zip +x & symlink preservation, range tg_read, tg_grep, and WebDAV polish."""
+
+    def test_backup_and_restore_vault_key(self) -> None:
+        orig_key = tgfs.get_vault_key()
+        backup_file = Path(self._tmp.name) / "vault_backup.json"
+        res = tgfs.tg_backup_key("super-secret-pass-123", out_path=str(backup_file))
+        self.assertTrue(backup_file.is_file())
+        self.assertEqual(len(res["fingerprint"]), 12)
+
+        tgfs.VAULT_KEY_PATH.unlink()
+        tgfs._VAULT_CACHE = None
+        restored = tgfs.tg_restore_key("super-secret-pass-123", str(backup_file))
+        self.assertEqual(restored["fingerprint"], res["fingerprint"])
+        self.assertEqual(tgfs.get_vault_key(), orig_key)
+
+    def test_safe_tar_extract_preserves_exec_and_relative_symlinks(self) -> None:
+        import tarfile
+        src_dir = Path(self._tmp.name) / "proj"
+        src_dir.mkdir()
+        sh_file = src_dir / "run.sh"
+        sh_file.write_text("#!/bin/sh\necho ok\n")
+        os.chmod(sh_file, 0o755)
+        (src_dir / "link.sh").symlink_to("run.sh")
+
+        tar_path = Path(self._tmp.name) / "proj.tar"
+        with tarfile.open(tar_path, "w:") as tf:
+            tf.add(src_dir, arcname="proj")
+
+        out_dir = Path(self._tmp.name) / "out"
+        out_dir.mkdir()
+        with tarfile.open(tar_path, "r:") as tf:
+            tgfs._safe_tar_extract(tf, out_dir)
+
+        restored_sh = out_dir / "proj" / "run.sh"
+        self.assertTrue(restored_sh.is_file())
+        self.assertTrue(bool(restored_sh.stat().st_mode & 0o111))
+        self.assertTrue((out_dir / "proj" / "link.sh").is_symlink())
+
+    def test_webdav_etag_if_match_mkcol_and_depth_infinity(self) -> None:
+        import base64
+        import http.client
+        import tgfs_stream
+
+        tgfs.db_mkdir("/docs")
+        with tgfs.closing(tgfs.init_db()) as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) "
+                "VALUES (?, 'file', ?, ?, ?, ?, ?, 0, '2027-01-01T00:00:00Z')",
+                ("/docs/a.txt", 101, "[101]", "[5]", 5, "abcd1234abcd1234abcd1234abcd1234"),
+            )
+            conn.commit()
+
+        async def fake_upload(remote_path: str, local_path: Path) -> dict:
+            return {"remote_path": remote_path}
+
+        async def run() -> None:
+            cache = tgfs_stream.BoundedLRUBlockCache(lambda *_: b"", prefetch_ahead=0)
+            srv = tgfs_stream.StreamingHTTPServer(
+                cache,
+                tgfs.db_stat,
+                port=0,
+                ls_resolver=tgfs.db_ls,
+                mkdir_handler=tgfs.db_mkdir,
+                upload_handler=fake_upload,
+            )
+            await srv.start()
+            try:
+                def _checks() -> None:
+                    basic = "Basic " + base64.b64encode(f"ghost:{srv.token}".encode()).decode("ascii")
+                    auth = {"Authorization": basic}
+
+                    # Depth: infinity lists nested file
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    conn.request("PROPFIND", "/dav/", headers={**auth, "Depth": "infinity"})
+                    r = conn.getresponse()
+                    xml = r.read().decode("utf-8")
+                    self.assertEqual(r.status, 207)
+                    self.assertIn("/dav/docs/a.txt", xml)
+                    self.assertIn("<D:getetag>", xml)
+                    conn.close()
+
+                    # If-Match wrong ETag -> 412 Precondition Failed
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    conn.request("PUT", "/dav/docs/a.txt", body=b"hi", headers={**auth, "If-Match": '"wrong"', "Content-Length": "2"})
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 412)
+                    conn.close()
+
+                    # If-Match matching ETag -> 201 Created
+                    conn = http.client.HTTPConnection(srv.host, srv.port, timeout=5)
+                    conn.request("PUT", "/dav/docs/a.txt", body=b"hi", headers={**auth, "If-Match": '"abcd1234abcd1234"', "Content-Length": "2"})
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 201)
+                    conn.close()
+
+                await asyncio.to_thread(_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()

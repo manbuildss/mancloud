@@ -70,6 +70,8 @@ public class GhostDocumentsProvider extends DocumentsProvider {
 
     private HandlerThread ioThread;
     private Handler ioHandler;
+    private final java.util.concurrent.ExecutorService uploadExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2);
 
     @Override
     public boolean onCreate() {
@@ -136,6 +138,27 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 bos.write(buf, 0, n);
             }
             return bos.toByteArray();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private void httpDownloadToFile(String fullUrl, File dest) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+        conn.setConnectTimeout(10000);
+        conn.setReadTimeout(60000);
+        try {
+            int code = conn.getResponseCode();
+            if (code == 404) throw new FileNotFoundException("Not found: " + fullUrl);
+            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+            try (InputStream in = conn.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    fos.write(buf, 0, n);
+                }
+            }
         } finally {
             conn.disconnect();
         }
@@ -425,7 +448,8 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             String documentId, String mode, CancellationSignal signal) throws FileNotFoundException {
         if (mode != null && mode.contains("w")) {
             boolean allowRead = mode.contains("r");
-            boolean truncate = mode.contains("t") || !allowRead;
+            boolean append = mode.contains("a");
+            boolean truncate = mode.contains("t") || (!allowRead && !append);
             return openWriteProxy(documentId, allowRead, truncate);
         }
         try {
@@ -461,7 +485,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                             closeStream();
                             HttpURLConnection conn = (HttpURLConnection) new URL(streamUrl).openConnection();
                             conn.setConnectTimeout(10000);
-                            conn.setReadTimeout(30000);
+                            conn.setReadTimeout(60000);
                             conn.setRequestProperty("Range", "bytes=" + offset + "-");
                             int code = conn.getResponseCode();
                             if (code != 206 && !(code == 200 && offset == 0)) {
@@ -536,10 +560,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 try {
                     String streamUrl = getBaseUrl() + "/stream" + encodePathSegments(documentId)
                             + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
-                    byte[] existing = httpGetBytes(streamUrl);
-                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                        fos.write(existing);
-                    }
+                    httpDownloadToFile(streamUrl, tmp);
                 } catch (FileNotFoundException ignored) {
                 }
             }
@@ -598,31 +619,41 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                         public void onRelease() {
                             try {
                                 finalRaf.close();
-                                long len = finalTmp.length();
-                                HttpURLConnection conn = (HttpURLConnection) new URL(putUrl).openConnection();
-                                conn.setConnectTimeout(10000);
-                                conn.setReadTimeout(300000);
-                                conn.setRequestMethod("PUT");
-                                conn.setDoOutput(true);
-                                conn.setFixedLengthStreamingMode(len);
-                                try (OutputStream out = conn.getOutputStream();
-                                     RandomAccessFile readRaf = new RandomAccessFile(finalTmp, "r")) {
-                                    byte[] buf = new byte[65536];
-                                    int n;
-                                    while ((n = readRaf.read(buf)) != -1) out.write(buf, 0, n);
-                                }
-                                int code = conn.getResponseCode();
-                                conn.disconnect();
-                                if (code < 200 || code >= 300) {
-                                    android.util.Log.e("GhostDrive", "Upload PUT failed HTTP " + code + " for " + documentId);
-                                }
-                            } catch (Exception e) {
-                                android.util.Log.e("GhostDrive", "Upload failed for " + documentId, e);
-                            } finally {
-                                pendingDocs.remove(documentId);
-                                finalTmp.delete();
-                                notifyPathAndParent(documentId);
+                            } catch (IOException ignored) {
                             }
+                            uploadExecutor.execute(() -> {
+                                boolean uploadedOk = false;
+                                try {
+                                    long len = finalTmp.length();
+                                    HttpURLConnection conn = (HttpURLConnection) new URL(putUrl).openConnection();
+                                    conn.setConnectTimeout(10000);
+                                    conn.setReadTimeout(300000);
+                                    conn.setRequestMethod("PUT");
+                                    conn.setDoOutput(true);
+                                    conn.setFixedLengthStreamingMode(len);
+                                    try (OutputStream out = conn.getOutputStream();
+                                         RandomAccessFile readRaf = new RandomAccessFile(finalTmp, "r")) {
+                                        byte[] buf = new byte[65536];
+                                        int n;
+                                        while ((n = readRaf.read(buf)) != -1) out.write(buf, 0, n);
+                                    }
+                                    int code = conn.getResponseCode();
+                                    conn.disconnect();
+                                    if (code >= 200 && code < 300) {
+                                        uploadedOk = true;
+                                    } else {
+                                        android.util.Log.e("GhostDrive", "Upload PUT failed HTTP " + code + " for " + documentId + " (kept " + finalTmp.getName() + ")");
+                                    }
+                                } catch (Exception e) {
+                                    android.util.Log.e("GhostDrive", "Upload failed for " + documentId + " (kept " + finalTmp.getName() + ")", e);
+                                } finally {
+                                    pendingDocs.remove(documentId);
+                                    if (uploadedOk) {
+                                        finalTmp.delete();
+                                    }
+                                    notifyPathAndParent(documentId);
+                                }
+                            });
                         }
                     },
                     ioHandler
@@ -743,5 +774,10 @@ public class GhostDocumentsProvider extends DocumentsProvider {
         } catch (Exception e) {
             throw new FileNotFoundException("Failed to delete " + documentId + ": " + e.getMessage());
         }
+    }
+
+    @Override
+    public void removeDocument(String documentId, String parentDocumentId) throws FileNotFoundException {
+        deleteDocument(documentId);
     }
 }

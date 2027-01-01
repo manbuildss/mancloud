@@ -153,11 +153,24 @@ public class MainActivity extends Activity {
             return;
         }
 
-        statusView.setText("Uploading " + uris.size() + " shared file(s) to /vault...");
+        final String[] presets = new String[]{"/vault", "/Documents", "/Movies", "/Pictures"};
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("Upload " + uris.size() + " file(s) to GHOST Drive")
+                .setItems(presets, (dlg, which) -> startShareUpload(uris, base, tok, presets[which]))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void startShareUpload(ArrayList<Uri> uris, String base, String tok, String targetFolder) {
+        final String cleanDir = targetFolder.startsWith("/") ? targetFolder : ("/" + targetFolder);
+        statusView.setText("Uploading " + uris.size() + " shared file(s) to " + cleanDir + "...");
         new Thread(() -> {
             int okCount = 0;
             String lastErr = "";
-            for (Uri u : uris) {
+            for (int idx = 0; idx < uris.size(); idx++) {
+                Uri u = uris.get(idx);
+                final int cur = idx + 1;
+                runOnUiThread(() -> statusView.setText("Uploading " + cur + "/" + uris.size() + " to " + cleanDir + "..."));
                 File tmp = null;
                 try {
                     String fname = resolveDisplayName(u);
@@ -171,7 +184,8 @@ public class MainActivity extends Activity {
                     }
                     long len = tmp.length();
                     String encName = URLEncoder.encode(fname, "UTF-8").replace("+", "%20");
-                    URL putUrl = new URL(base + "/dav/vault/" + encName + "?token=" + URLEncoder.encode(tok, "UTF-8"));
+                    String encDir = URLEncoder.encode(cleanDir.substring(1), "UTF-8").replace("+", "%20").replace("%2F", "/");
+                    URL putUrl = new URL(base + "/dav/" + encDir + "/" + encName + "?token=" + URLEncoder.encode(tok, "UTF-8"));
                     HttpURLConnection conn = (HttpURLConnection) putUrl.openConnection();
                     conn.setConnectTimeout(10000);
                     conn.setReadTimeout(300000);
@@ -198,13 +212,13 @@ public class MainActivity extends Activity {
                 }
             }
             getContentResolver().notifyChange(
-                    DocumentsContract.buildChildDocumentsUri(GhostDocumentsProvider.AUTHORITY, "/vault"), null
+                    DocumentsContract.buildChildDocumentsUri(GhostDocumentsProvider.AUTHORITY, cleanDir), null
             );
             final int done = okCount;
             final String err = lastErr;
             runOnUiThread(() -> {
                 if (done == uris.size()) {
-                    statusView.setText("Uploaded " + done + " file(s) to GHOST Drive /vault!");
+                    statusView.setText("Uploaded " + done + " file(s) to GHOST Drive " + cleanDir + "!");
                 } else {
                     statusView.setText("Uploaded " + done + "/" + uris.size() + " (last error: " + err + ")");
                 }

@@ -500,12 +500,14 @@ class StreamingHTTPServer:
             clean_name = rp[:-4] if rp.endswith(".enc") else rp
             ctype = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
             size = int(item.get("size") or 0)
+            etag = self._item_etag(item)
             props = (
                 f"<D:displayname>{xml_escape(dname)}</D:displayname>"
                 f"<D:resourcetype/>"
                 f"<D:getcontentlength>{size}</D:getcontentlength>"
                 f"<D:getcontenttype>{xml_escape(ctype)}</D:getcontenttype>"
                 f"<D:getlastmodified>{lastmod}</D:getlastmodified>"
+                f"<D:getetag>{xml_escape(etag)}</D:getetag>"
             )
         return (
             f"<D:response>"
@@ -514,6 +516,13 @@ class StreamingHTTPServer:
             f"<D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
             f"</D:response>"
         )
+
+    @staticmethod
+    def _item_etag(item: dict) -> str:
+        sha = (item.get("sha256") or "").strip()
+        if sha:
+            return f'"{sha[:16]}"'
+        return f'"{item.get("msg_id") or 0}-{item.get("size") or 0}"'
 
     async def _handle_dav(
         self,
@@ -617,13 +626,14 @@ class StreamingHTTPServer:
                 return True
             if clen > 0:
                 await reader.readexactly(clen)
-            depth = headers.get("depth", "1").strip()
+            depth = headers.get("depth", "1").strip().lower()
             target_item: dict | None = None
             children: list[dict] = []
             if norm == "/":
                 target_item = {"remote_path": "/", "kind": "folder", "size": 0}
                 if self.ls_resolver is not None and depth != "0":
-                    children = _direct_children(self.ls_resolver("/"), "/")
+                    all_rows = self.ls_resolver("/")
+                    children = [r for r in all_rows if r.get("remote_path") != "/"] if depth == "infinity" else _direct_children(all_rows, "/")
             else:
                 try:
                     target_item = self.resolver(norm)
@@ -636,7 +646,8 @@ class StreamingHTTPServer:
                         await self._send_error(writer, 404, "Not Found")
                         return True
                 if target_item.get("kind") == "folder" and self.ls_resolver is not None and depth != "0":
-                    children = _direct_children(self.ls_resolver(norm), norm)
+                    all_rows = self.ls_resolver(norm)
+                    children = [r for r in all_rows if r.get("remote_path") != norm] if depth == "infinity" else _direct_children(all_rows, norm)
 
             xml_items = [self._dav_response_xml(target_item)] + [self._dav_response_xml(c) for c in children]
             body = (
@@ -659,7 +670,17 @@ class StreamingHTTPServer:
             if self.mkdir_handler is None or norm == "/":
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return True
-            self.mkdir_handler(norm)
+            try:
+                self.mkdir_handler(norm)
+            except FileExistsError as exc:
+                await self._send_error(writer, 405, "Method Not Allowed", body_text=str(exc))
+                return True
+            except FileNotFoundError as exc:
+                await self._send_error(writer, 409, "Conflict", body_text=str(exc))
+                return True
+            except ValueError as exc:
+                await self._send_error(writer, 400, "Bad Request", body_text=str(exc))
+                return True
             writer.write(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return True
@@ -668,8 +689,28 @@ class StreamingHTTPServer:
             if self.upload_handler is None or norm == "/":
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return True
+            if_match = headers.get("if-match", "").strip()
+            if_none_match = headers.get("if-none-match", "").strip()
+            if if_match or if_none_match:
+                existing_item: dict | None = None
+                try:
+                    existing_item = self.resolver(norm)
+                except FileNotFoundError:
+                    existing_item = None
+                if if_none_match == "*" and existing_item is not None:
+                    await self._send_error(writer, 412, "Precondition Failed")
+                    return True
+                if if_match:
+                    if existing_item is None:
+                        await self._send_error(writer, 412, "Precondition Failed")
+                        return True
+                    cur_etag = self._item_etag(existing_item)
+                    if if_match != "*" and if_match != cur_etag:
+                        await self._send_error(writer, 412, "Precondition Failed")
+                        return True
             is_chunked = "chunked" in headers.get("transfer-encoding", "").lower()
             total_in = 0
+            max_put_bytes = 8 * 1024 * 1024 * 1024
             if not is_chunked:
                 if "content-length" not in headers:
                     await self._send_error(writer, 411, "Length Required")
@@ -682,7 +723,7 @@ class StreamingHTTPServer:
                 if total_in < 0:
                     await self._send_error(writer, 400, "Bad Request")
                     return True
-                if total_in > 2 * 1024 * 1024 * 1024:
+                if total_in > max_put_bytes:
                     await self._send_error(writer, 413, "Payload Too Large")
                     return True
             if headers.get("expect", "").lower() == "100-continue":
