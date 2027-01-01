@@ -517,9 +517,16 @@ class StreamingHTTPServer:
 
         norm = "/" + remote_path.strip("/")
         if method == "PROPFIND":
-            clen = int(headers.get("content-length") or 0)
+            try:
+                clen = int(headers.get("content-length") or 0)
+            except ValueError:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
+            if clen < 0 or clen > 1024 * 1024:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
             if clen > 0:
-                await reader.readexactly(min(clen, 1024 * 1024))
+                await reader.readexactly(clen)
             depth = headers.get("depth", "1").strip()
             target_item: dict | None = None
             children: list[dict] = []
@@ -574,11 +581,22 @@ class StreamingHTTPServer:
             if "content-length" not in headers:
                 await self._send_error(writer, 411, "Length Required")
                 return True
-            total_in = int(headers["content-length"])
-            if total_in < 0 or total_in > 2 * 1024 * 1024 * 1024:
+            try:
+                total_in = int(headers["content-length"])
+            except ValueError:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
+            if total_in < 0:
+                await self._send_error(writer, 400, "Bad Request")
+                return True
+            if total_in > 2 * 1024 * 1024 * 1024:
                 await self._send_error(writer, 413, "Payload Too Large")
                 return True
-            fd, tmp_name = tempfile.mkstemp(prefix="tg-dav-put-")
+            if headers.get("expect", "").lower() == "100-continue":
+                writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                await writer.drain()
+            suffix = Path(norm).suffix or ".bin"
+            fd, tmp_name = tempfile.mkstemp(prefix="tg-dav-put-", suffix=suffix)
             os.close(fd)
             tmp_path = Path(tmp_name)
             try:
@@ -665,11 +683,20 @@ class StreamingHTTPServer:
 
             if parsed.path == "/api/stat" and method == "GET":
                 rpath = "/" + ((qs.get("path") or ["/"])[0]).strip("/")
-                await self._send_json(writer, self.resolver(rpath))
+                if rpath == "/":
+                    await self._send_json(writer, {"remote_path": "/", "kind": "folder", "size": 0})
+                    return
+                try:
+                    await self._send_json(writer, self.resolver(rpath))
+                except FileNotFoundError:
+                    if self.ls_resolver is not None and self.ls_resolver(rpath):
+                        await self._send_json(writer, {"remote_path": rpath, "kind": "folder", "size": 0})
+                    else:
+                        await self._send_error(writer, 404, "Not Found")
                 return
 
             if parsed.path.startswith("/thumb/") and self.thumb_resolver is not None:
-                remote_path = "/" + unquote(parsed.path[len("/thumb/"):]).lstrip("/")
+                remote_path = "/" + unquote(parsed.path[len("/thumb/"):]).strip("/")
                 thumb_bytes = self.thumb_resolver(remote_path)
                 if not thumb_bytes:
                     await self._send_error(writer, 404, "Thumbnail Not Found")
@@ -699,7 +726,7 @@ class StreamingHTTPServer:
                 if method not in ("GET", "HEAD"):
                     await self._send_error(writer, 405, "Method Not Allowed")
                     return
-                remote_path = "/" + unquote(parsed.path[len("/stream/"):]).lstrip("/")
+                remote_path = "/" + unquote(parsed.path[len("/stream/"):]).strip("/")
             else:
                 await self._send_error(writer, 404, "Not Found")
                 return

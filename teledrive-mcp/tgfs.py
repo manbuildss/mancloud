@@ -849,16 +849,35 @@ async def tg_write(
     remote_path: str,
     tags: list[str] | str | None = None,
     topic_id: int | None = None,
+    client: TelegramClient | None = None,
+    entity=None,
+    cfg: dict | None = None,
 ) -> dict:
     src = Path(local_path).resolve()
     if not src.is_file():
         raise FileNotFoundError(f"Local file not found: {src}")
     norm = "/" + remote_path.strip("/")
+    old_msg_ids: list[int] = []
+    old_thumb = ""
+    try:
+        existing = db_stat(norm)
+        if existing.get("kind") == "folder":
+            raise IsADirectoryError(f"Cannot overwrite folder: {norm}")
+        old_msg_ids = _parse_msg_ids(existing)
+        old_thumb = existing.get("thumb_path") or ""
+    except FileNotFoundError:
+        pass
+
     norm_tags = _normalize_tags(tags)
     thumb_path_str, media_meta = _generate_micro_thumb_and_meta(src, norm)
-    client, cfg = await get_client()
+    owns_client = client is None
+    if owns_client:
+        client, cfg = await get_client()
+    elif cfg is None:
+        cfg = load_config()
     try:
-        entity = await resolve_channel(client, cfg)
+        if entity is None:
+            entity = await resolve_channel(client, cfg)
         resolved_topic = resolve_topic_id(norm, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
         msg_ids, part_sizes = await upload_file_parts(client, entity, src, norm, topic_id=resolved_topic)
         sha = sha256_file(src)
@@ -886,6 +905,13 @@ async def tg_write(
                 ),
             )
             conn.commit()
+        if old_msg_ids:
+            try:
+                await with_flood_retry(client.delete_messages, entity, old_msg_ids)
+            except Exception:
+                pass
+        if old_thumb and old_thumb != thumb_path_str:
+            Path(old_thumb).unlink(missing_ok=True)
         _invalidate_stream_cache(norm)
         return {
             "remote_path": norm,
@@ -899,8 +925,13 @@ async def tg_write(
             "media_meta": media_meta,
             "thumb_path": thumb_path_str,
         }
+    except Exception:
+        if thumb_path_str:
+            Path(thumb_path_str).unlink(missing_ok=True)
+        raise
     finally:
-        await client.disconnect()
+        if owns_client:
+            await client.disconnect()
 
 
 async def tg_read(remote_path: str, dest_path: str) -> dict:
@@ -918,13 +949,24 @@ async def tg_read(remote_path: str, dest_path: str) -> dict:
         await client.disconnect()
 
 
-async def tg_rm(remote_path: str) -> dict:
-    meta = db_stat(remote_path)
+async def tg_rm(
+    remote_path: str,
+    client: TelegramClient | None = None,
+    entity=None,
+    cfg: dict | None = None,
+) -> dict:
+    norm = "/" + remote_path.strip("/")
+    meta = db_stat(norm)
     msg_ids = _parse_msg_ids(meta)
-    client, cfg = await get_client()
+    owns_client = client is None
+    if owns_client:
+        client, cfg = await get_client()
+    elif cfg is None:
+        cfg = load_config()
     try:
         if msg_ids:
-            entity = await resolve_channel(client, cfg)
+            if entity is None:
+                entity = await resolve_channel(client, cfg)
             await with_flood_retry(client.delete_messages, entity, msg_ids)
         tpath = meta.get("thumb_path") or ""
         if tpath:
@@ -935,7 +977,8 @@ async def tg_rm(remote_path: str) -> dict:
         _invalidate_stream_cache(meta["remote_path"])
         return {"deleted": meta["remote_path"], "msg_id": meta["msg_id"], "msg_ids": msg_ids}
     finally:
-        await client.disconnect()
+        if owns_client:
+            await client.disconnect()
 
 
 async def tg_offload(
@@ -1232,6 +1275,7 @@ class StreamingRuntime:
         self.port = port
         self.client: TelegramClient | None = None
         self.entity = None
+        self._cfg: dict | None = None
         self._msg_cache: dict[int, object] = {}
         self.cache = BoundedLRUBlockCache(self._fetch_chunk)
         self.server: StreamingHTTPServer | None = None
@@ -1242,6 +1286,7 @@ class StreamingRuntime:
         async with self._lock:
             if self.client is None or not self.client.is_connected():
                 self.client, cfg = await get_client()
+                self._cfg = cfg
                 self.entity = await resolve_channel(self.client, cfg)
             return self.client, self.entity
 
@@ -1266,7 +1311,16 @@ class StreamingRuntime:
         async with self._lock:
             if self.server is None:
                 async def _dav_upload(remote_path: str, tmp_path: Path) -> dict:
-                    return await tg_write(str(tmp_path), remote_path)
+                    client, entity = await self.ensure_connected()
+                    return await tg_write(
+                        str(tmp_path), remote_path, client=client, entity=entity, cfg=self._cfg
+                    )
+
+                async def _dav_delete(remote_path: str) -> dict:
+                    client, entity = await self.ensure_connected()
+                    return await tg_rm(
+                        remote_path, client=client, entity=entity, cfg=self._cfg
+                    )
 
                 self.server = StreamingHTTPServer(
                     self.cache,
@@ -1279,7 +1333,7 @@ class StreamingRuntime:
                     search_resolver=db_search,
                     mkdir_handler=db_mkdir,
                     upload_handler=_dav_upload,
-                    delete_handler=tg_rm,
+                    delete_handler=_dav_delete,
                 )
                 await self.server.start()
             return self.server

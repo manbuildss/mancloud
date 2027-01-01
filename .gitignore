@@ -12,3 +12,6 @@ bin/
 
 .slim/deepwork/
 ui/.tanstack/
+
+__pycache__/
+*.pyc

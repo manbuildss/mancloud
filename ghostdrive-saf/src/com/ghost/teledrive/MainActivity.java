@@ -151,6 +151,12 @@ public class MainActivity extends Activity {
             Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             fallback.addCategory(Intent.CATEGORY_OPENABLE);
             fallback.setType("*/*");
+            fallback.putExtra(
+                    DocumentsContract.EXTRA_INITIAL_URI,
+                    DocumentsContract.buildRootUri(
+                            GhostDocumentsProvider.AUTHORITY, GhostDocumentsProvider.ROOT_ID
+                    )
+            );
             startActivity(fallback);
         }
     }
