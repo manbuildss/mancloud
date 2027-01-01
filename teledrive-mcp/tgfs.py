@@ -84,9 +84,19 @@ def load_config() -> dict:
     return json.loads(CONF_PATH.read_text())
 
 
+_VAULT_CACHE: tuple[Path, int, bytes, AESGCM] | None = None
+_SCHEMA_INIT_PATHS: set[Path] = set()
+
+
 def get_vault_key() -> bytes:
+    global _VAULT_CACHE
     if VAULT_KEY_PATH.exists():
-        return bytes.fromhex(VAULT_KEY_PATH.read_text().strip())
+        mtime_ns = VAULT_KEY_PATH.stat().st_mtime_ns
+        if _VAULT_CACHE is not None and _VAULT_CACHE[0] == VAULT_KEY_PATH and _VAULT_CACHE[1] == mtime_ns:
+            return _VAULT_CACHE[2]
+        key = bytes.fromhex(VAULT_KEY_PATH.read_text().strip())
+        _VAULT_CACHE = (VAULT_KEY_PATH, mtime_ns, key, AESGCM(key))
+        return key
     VAULT_KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(32)
     fd = os.open(VAULT_KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -94,16 +104,25 @@ def get_vault_key() -> bytes:
         os.write(fd, (key.hex() + "\n").encode("ascii"))
     finally:
         os.close(fd)
+    _VAULT_CACHE = (VAULT_KEY_PATH, VAULT_KEY_PATH.stat().st_mtime_ns, key, AESGCM(key))
     return key
+
+
+def get_vault_aesgcm() -> AESGCM:
+    get_vault_key()
+    return _VAULT_CACHE[3]
 
 
 def init_db() -> sqlite3.Connection:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    existed = DB_PATH.exists()
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    if DB_PATH.exists():
-        os.chmod(DB_PATH, 0o600)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
+    if existed and DB_PATH in _SCHEMA_INIT_PATHS:
+        return conn
+    if existed:
+        os.chmod(DB_PATH, 0o600)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(
@@ -202,6 +221,7 @@ def init_db() -> sqlite3.Connection:
         if files_count > 0 and fts_count == 0:
             conn.execute("INSERT INTO files_fts(files_fts) VALUES('rebuild')")
     conn.commit()
+    _SCHEMA_INIT_PATHS.add(DB_PATH)
     return conn
 
 
@@ -1068,7 +1088,7 @@ async def tg_write(
         pass
 
     norm_tags = _normalize_tags(tags)
-    thumb_path_str, media_meta = _generate_micro_thumb_and_meta(src, norm)
+    thumb_path_str, media_meta = await asyncio.to_thread(_generate_micro_thumb_and_meta, src, norm)
     owns_client = client is None
     if owns_client:
         client, cfg = await get_client()
@@ -1079,7 +1099,7 @@ async def tg_write(
             entity = await resolve_channel(client, cfg)
         resolved_topic = resolve_topic_id(norm, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
         msg_ids, part_sizes = await upload_file_parts(client, entity, src, norm, topic_id=resolved_topic)
-        sha = sha256_file(src)
+        sha = await asyncio.to_thread(sha256_file, src)
         size = src.stat().st_size
         now = datetime.now(timezone.utc).isoformat()
         with closing(init_db()) as conn:
@@ -1467,6 +1487,9 @@ async def tg_sync_index(direction: str = "push") -> dict:
             for suffix in ("-wal", "-shm"):
                 DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
             os.replace(tmp_target, DB_PATH)
+            _SCHEMA_INIT_PATHS.discard(DB_PATH)
+            if _STREAM_RUNTIME is not None:
+                _STREAM_RUNTIME.cache.close()
     finally:
         await client.disconnect()
 
@@ -1627,7 +1650,7 @@ class StreamingRuntime:
             raw = await self._download_slice(msg_id, aligned_off, need)
             return raw[skip : skip + length]
 
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(4)
         tasks = []
         pos = 0
         while pos < need:
@@ -1671,7 +1694,7 @@ class StreamingRuntime:
             frame = bytearray()
             for mid, loff, rlen in spans:
                 frame.extend(await self._read_raw_span(mid, loff, rlen))
-            return decrypt_tgfs2_frame(bytes(frame), chunk_idx, get_vault_key())
+            return decrypt_tgfs2_frame(bytes(frame), chunk_idx, get_vault_key(), aes=get_vault_aesgcm())
 
         start = chunk_idx * CHUNK_SIZE
         length = min(CHUNK_SIZE, plain_size - start)
@@ -1920,6 +1943,11 @@ def _pop_opt_arg(args_list: list[str], opt: str) -> tuple[list[str], str | None]
 
 
 def main():
+    try:
+        import uvloop
+        uvloop.install()
+    except ImportError:
+        pass
     args = sys.argv[1:]
     if "--mcp" in args:
         asyncio.run(run_mcp())

@@ -396,11 +396,17 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     @Override
     public AssetFileDescriptor openDocumentThumbnail(
             String documentId, Point sizeHint, CancellationSignal signal) throws FileNotFoundException {
+        if (signal != null && signal.isCanceled()) {
+            throw new FileNotFoundException("Cancelled");
+        }
         File tmp = null;
         try {
             String url = getBaseUrl() + "/thumb" + encodePathSegments(documentId)
                     + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
             byte[] thumb = httpGetBytes(url);
+            if (signal != null && signal.isCanceled()) {
+                throw new FileNotFoundException("Cancelled");
+            }
             tmp = File.createTempFile("tgthumb_", ".webp", getContext().getCacheDir());
             try (FileOutputStream fos = new FileOutputStream(tmp)) {
                 fos.write(thumb);
@@ -435,6 +441,38 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             return sm.openProxyFileDescriptor(
                     ParcelFileDescriptor.MODE_READ_ONLY,
                     new ProxyFileDescriptorCallback() {
+                        private HttpURLConnection activeConn = null;
+                        private InputStream activeIn = null;
+                        private long currentPos = -1L;
+
+                        private void closeStream() {
+                            if (activeIn != null) {
+                                try { activeIn.close(); } catch (IOException ignored) {}
+                                activeIn = null;
+                            }
+                            if (activeConn != null) {
+                                activeConn.disconnect();
+                                activeConn = null;
+                            }
+                            currentPos = -1L;
+                        }
+
+                        private void openStreamAt(long offset) throws IOException {
+                            closeStream();
+                            HttpURLConnection conn = (HttpURLConnection) new URL(streamUrl).openConnection();
+                            conn.setConnectTimeout(10000);
+                            conn.setReadTimeout(30000);
+                            conn.setRequestProperty("Range", "bytes=" + offset + "-");
+                            int code = conn.getResponseCode();
+                            if (code != 206 && !(code == 200 && offset == 0)) {
+                                conn.disconnect();
+                                throw new IOException("HTTP " + code);
+                            }
+                            activeConn = conn;
+                            activeIn = new java.io.BufferedInputStream(conn.getInputStream(), 262144);
+                            currentPos = offset;
+                        }
+
                         @Override
                         public long onGetSize() {
                             return totalSize;
@@ -443,37 +481,42 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                         @Override
                         public int onRead(long offset, int size, byte[] data) throws ErrnoException {
                             if (size <= 0 || offset >= totalSize) return 0;
-                            long end = Math.min(totalSize - 1, offset + size - 1);
-                            HttpURLConnection conn = null;
                             try {
-                                conn = (HttpURLConnection) new URL(streamUrl).openConnection();
-                                conn.setConnectTimeout(10000);
-                                conn.setReadTimeout(30000);
-                                conn.setRequestProperty("Range", "bytes=" + offset + "-" + end);
-                                int code = conn.getResponseCode();
-                                if (code != 206 && !(code == 200 && offset == 0)) {
-                                    throw new ErrnoException("onRead", OsConstants.EIO);
+                                if (activeIn == null || offset < currentPos || (offset - currentPos) > 524288L) {
+                                    openStreamAt(offset);
+                                } else if (offset > currentPos) {
+                                    long toSkip = offset - currentPos;
+                                    while (toSkip > 0) {
+                                        long skipped = activeIn.skip(toSkip);
+                                        if (skipped <= 0) {
+                                            if (activeIn.read() < 0) {
+                                                openStreamAt(offset);
+                                                break;
+                                            }
+                                            skipped = 1;
+                                        }
+                                        toSkip -= skipped;
+                                        currentPos += skipped;
+                                    }
                                 }
-                                InputStream in = conn.getInputStream();
+                                int expected = (int) Math.min(size, totalSize - offset);
                                 int totalRead = 0;
-                                int expected = (int) (end - offset + 1);
                                 while (totalRead < expected) {
-                                    int n = in.read(data, totalRead, expected - totalRead);
+                                    int n = activeIn.read(data, totalRead, expected - totalRead);
                                     if (n < 0) break;
                                     totalRead += n;
+                                    currentPos += n;
                                 }
                                 return totalRead;
-                            } catch (ErrnoException ee) {
-                                throw ee;
                             } catch (Exception e) {
+                                closeStream();
                                 throw new ErrnoException("onRead", OsConstants.EIO, e);
-                            } finally {
-                                if (conn != null) conn.disconnect();
                             }
                         }
 
                         @Override
                         public void onRelease() {
+                            closeStream();
                         }
                     },
                     ioHandler

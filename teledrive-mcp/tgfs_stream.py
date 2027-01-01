@@ -73,7 +73,7 @@ def map_span_to_parts(
     return slices
 
 
-def decrypt_tgfs2_frame(frame_bytes: bytes, chunk_idx: int, key: bytes) -> bytes:
+def decrypt_tgfs2_frame(frame_bytes: bytes, chunk_idx: int, key: bytes, aes: AESGCM | None = None) -> bytes:
     """Decrypt a single TGFS2 frame using chunk_idx as AAD."""
     if len(frame_bytes) < 32:
         raise ValueError(f"Truncated TGFS2 frame at chunk {chunk_idx}")
@@ -83,7 +83,8 @@ def decrypt_tgfs2_frame(frame_bytes: bytes, chunk_idx: int, key: bytes) -> bytes
     if len(ct) != ct_len:
         raise ValueError(f"TGFS2 frame length mismatch at chunk {chunk_idx}: expected {ct_len}, got {len(ct)}")
     aad = struct.pack(">Q", chunk_idx)
-    return AESGCM(key).decrypt(nonce, ct, aad)
+    cipher = aes if aes is not None else AESGCM(key)
+    return cipher.decrypt(nonce, ct, aad)
 
 
 class BoundedLRUBlockCache:
@@ -104,11 +105,13 @@ class BoundedLRUBlockCache:
         self._cache: OrderedDict[tuple[str, int], bytes] = OrderedDict()
         self._current_bytes = 0
         self._in_flight: dict[tuple[str, int], asyncio.Future] = {}
-        self._prefetch_sem = asyncio.Semaphore(2)
+        self._prefetch_sem = asyncio.Semaphore(3)
         self._prefetch_tasks: dict[str, set[asyncio.Task]] = {}
         self._last_chunk: dict[str, int] = {}
+        self._epoch: dict[str, int] = {}
 
     def invalidate(self, file_key: str) -> None:
+        self._epoch[file_key] = self._epoch.get(file_key, 0) + 1
         self._cancel_prefetch(file_key)
         self._last_chunk.pop(file_key, None)
         for k in [k for k in self._cache if k[0] == file_key]:
@@ -125,18 +128,21 @@ class BoundedLRUBlockCache:
 
     async def get_chunk(self, file_key: str, chunk_idx: int, total_chunks: int, prefetch: bool = True) -> bytes:
         key = (file_key, chunk_idx)
-        if key in self._cache:
-            self._cache.move_to_end(key)
-            data = self._cache[key]
-        else:
+        while True:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                data = self._cache[key]
+                break
             fut = self._in_flight.get(key)
             if fut is None:
+                epoch = self._epoch.get(file_key, 0)
                 loop = asyncio.get_running_loop()
                 fut = loop.create_future()
                 self._in_flight[key] = fut
                 try:
                     data = await self._fetcher(file_key, chunk_idx)
-                    self._put(key, data)
+                    if self._epoch.get(file_key, 0) == epoch:
+                        self._put(key, data)
                     if not fut.done():
                         fut.set_result(data)
                 except BaseException as exc:
@@ -148,13 +154,19 @@ class BoundedLRUBlockCache:
                     raise
                 finally:
                     self._in_flight.pop(key, None)
-            else:
+                break
+            try:
                 data = await asyncio.shield(fut)
+                break
+            except asyncio.CancelledError:
+                if fut.cancelled():
+                    continue
+                raise
 
         if prefetch:
             prev = self._last_chunk.get(file_key)
             self._last_chunk[file_key] = chunk_idx
-            if prev is not None and abs(chunk_idx - prev) > 4:
+            if prev is not None and abs(chunk_idx - prev) > 2:
                 self._cancel_prefetch(file_key)
             self._schedule_prefetch(file_key, chunk_idx, total_chunks)
         return data
