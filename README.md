@@ -84,5 +84,5 @@ This starts `http://127.0.0.1:8091` and prints your persistent `token` (saved in
 ## Repository Layout
 - [`teledrive-mcp/`](teledrive-mcp/README.md) — Python MCP server, `TGFS2` streaming engine, WebDAV/JSON API, CLI, and unit tests (`python -m unittest discover -s teledrive-mcp -p "test_*.py" -v`).
 - [`ghostdrive-saf/`](ghostdrive-saf/README.md) — Android SAF `DocumentsProvider` + `AppFuse` APK source & build script.
+- [`deploy/`](deploy/) — Systemd unit, Caddy reverse proxy, Dockerfile, and sysctl tuning for 24/7 VPS hosting.
 - [`docs/`](docs/index.html) — ManCloud GitHub Pages site.
-- `cmd/`, `internal/`, `ui/` — Upstream Go [Teldrive](https://github.com/tgdrive/teldrive) codebase.
