@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ManCloud — Unlimited Encrypted Telegram Cloud &amp; WebDAV Drive</title>
+  <link rel="icon" type="image/png" href="assets/mancloud_logo_1x1_transparent.png" />
   <meta name="description" content="ManCloud turns your private Telegram channel into an AES-256-GCM encrypted cloud drive with WebDAV mount, HTTP Range streaming, and MCP tools for Android, Windows, macOS, Linux, and iOS." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -130,19 +131,16 @@
     }
     .brand:hover { text-decoration: none; }
 
-    .brand-badge {
-      width: 26px;
-      height: 26px;
+    .brand-logo {
+      width: 28px;
+      height: 28px;
       border-radius: 7px;
-      background: var(--accent-soft);
-      border: 1px solid var(--accent-border);
-      display: grid;
-      place-items: center;
-      color: var(--accent);
-      font-weight: 700;
-      font-size: 13px;
+      object-fit: cover;
       flex-shrink: 0;
     }
+    .logo-light { display: none; }
+    html[data-theme="light"] .logo-dark { display: none; }
+    html[data-theme="light"] .logo-light { display: block; }
 
     .version-pill {
       font-size: 11px;
@@ -626,7 +624,8 @@
         <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
       <a class="brand" href="#overview">
-        <span class="brand-badge">M</span>
+        <img class="brand-logo logo-dark" src="assets/mancloud_logo_1x1_transparent.png" alt="ManCloud" width="28" height="28" />
+        <img class="brand-logo logo-light" src="assets/mancloud_logo_1x1_transparent_darktext.png" alt="ManCloud" width="28" height="28" />
         <span>ManCloud</span>
       </a>
       <span class="version-pill">v2.0 · TGFS2</span>

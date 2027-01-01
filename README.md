@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/mancloud_logo_1x1_dark.jpg" alt="ManCloud Logo" width="160" style="border-radius: 20px;" />
+</p>
+
 # ManCloud
 
 **Zero-DB, AES-256-GCM Encrypted Telegram Cloud Drive, Live HTTP Range Streamer, WebDAV Server & Native Android Files (`SAF`) App.**
