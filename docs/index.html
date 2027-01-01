@@ -632,7 +632,7 @@
     </div>
     <div class="topbar-right">
       <button class="icon-btn" id="themeBtn" aria-label="Toggle color theme">Theme</button>
-      <a class="gh-link" href="https://github.com/supportaureliafx/mancloud" target="_blank" rel="noopener">GitHub</a>
+      <a class="gh-link" href="https://github.com/manbuildss/mancloud" target="_blank" rel="noopener">GitHub</a>
     </div>
   </header>
 
@@ -657,7 +657,7 @@
         <a class="nav-link" href="#security">AES-256-GCM &amp; Sync</a>
       </div>
       <div class="sidebar-mobile-footer">
-        <a class="btn-secondary" style="width:100%;justify-content:center;" href="https://github.com/supportaureliafx/mancloud" target="_blank" rel="noopener">View on GitHub</a>
+        <a class="btn-secondary" style="width:100%;justify-content:center;" href="https://github.com/manbuildss/mancloud" target="_blank" rel="noopener">View on GitHub</a>
       </div>
     </aside>
 
@@ -670,7 +670,7 @@
         </p>
         <div class="hero-actions">
           <a class="btn-primary" href="#setup">Quick Setup</a>
-          <a class="btn-secondary" href="https://github.com/supportaureliafx/mancloud" target="_blank" rel="noopener">GitHub Repo</a>
+          <a class="btn-secondary" href="https://github.com/manbuildss/mancloud" target="_blank" rel="noopener">GitHub Repo</a>
         </div>
 
         <div class="cards">
@@ -684,7 +684,7 @@
           </div>
           <div class="card">
             <div class="card-title">Zero-Knowledge Crypto</div>
-            <p>Per-chunk 512 KiB AES-256-GCM framing (<code>TGFS2</code>) with local keyfile — Telegram only sees encrypted blobs.</p>
+            <p>Per-chunk 4 MiB AES-256-GCM framing (<code>TGFS2</code>) with local keyfile — Telegram only sees encrypted blobs.</p>
           </div>
           <div class="card">
             <div class="card-title">MCP Agent Ready</div>
@@ -719,21 +719,21 @@
           <div class="tab-panel active" role="tabpanel" id="panel-android" aria-labelledby="tab-android" data-panel="android">
             <div class="code-wrap">
               <div class="code-head"><span>Termux / AGY Shell</span><button class="copy-btn">Copy</button></div>
-              <pre><code>git clone https://github.com/supportaureliafx/mancloud.git
+              <pre><code>git clone https://github.com/manbuildss/mancloud.git
 cd mancloud/teledrive-mcp
-pip install -r requirements.txt
+pip install telethon cryptography pillow tgcrypto zstandard
 python tgfs.py login
 python tgfs.py serve 8091</code></pre>
             </div>
-            <p>Install <code>ghostdrive-saf.apk</code> (from <code>android-saf-app/</code>) to browse, upload, rename, and stream inside Android's system Files app without root.</p>
+            <p>Build or install <code>ghostdrive-saf.apk</code> (from <code>ghostdrive-saf/</code>) to browse, upload, rename, and stream inside Android's system Files app without root.</p>
           </div>
 
           <div class="tab-panel" role="tabpanel" id="panel-windows" aria-labelledby="tab-windows" data-panel="windows">
             <div class="code-wrap">
               <div class="code-head"><span>PowerShell (Windows 10/11)</span><button class="copy-btn">Copy</button></div>
-              <pre><code>git clone https://github.com/supportaureliafx/mancloud.git
+              <pre><code>git clone https://github.com/manbuildss/mancloud.git
 cd mancloud\teledrive-mcp
-pip install -r requirements.txt zstandard
+pip install telethon cryptography pillow tgcrypto zstandard
 python tgfs.py login
 python tgfs.py serve 8091</code></pre>
             </div>
@@ -743,9 +743,9 @@ python tgfs.py serve 8091</code></pre>
           <div class="tab-panel" role="tabpanel" id="panel-macos" aria-labelledby="tab-macos" data-panel="macos">
             <div class="code-wrap">
               <div class="code-head"><span>macOS Terminal (zsh)</span><button class="copy-btn">Copy</button></div>
-              <pre><code>git clone https://github.com/supportaureliafx/mancloud.git
+              <pre><code>git clone https://github.com/manbuildss/mancloud.git
 cd mancloud/teledrive-mcp
-python3 -m pip install -r requirements.txt zstandard
+python3 -m pip install telethon cryptography pillow tgcrypto zstandard
 python3 tgfs.py login
 python3 tgfs.py serve 8091</code></pre>
             </div>
@@ -755,9 +755,9 @@ python3 tgfs.py serve 8091</code></pre>
           <div class="tab-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" data-panel="linux">
             <div class="code-wrap">
               <div class="code-head"><span>Linux (Ubuntu / Debian / Arch)</span><button class="copy-btn">Copy</button></div>
-              <pre><code>git clone https://github.com/supportaureliafx/mancloud.git
+              <pre><code>git clone https://github.com/manbuildss/mancloud.git
 cd mancloud/teledrive-mcp
-python3 -m pip install -r requirements.txt zstandard
+python3 -m pip install telethon cryptography pillow tgcrypto zstandard
 python3 tgfs.py login
 python3 tgfs.py serve 8091</code></pre>
             </div>
@@ -777,7 +777,7 @@ python3 tgfs.py serve 8091</code></pre>
       <section id="streaming">
         <h2>HTTP Range Streaming</h2>
         <p>
-          ManCloud serves an on-the-fly decrypting HTTP server supporting <code>Range: bytes=start-end</code> (HTTP 206), 16 MiB ring-buffer caching, and head/tail MP4/MKV/ZIP preloading so seeking is instant in VLC, MPV, MX Player, or browsers.
+          ManCloud serves an on-the-fly decrypting HTTP server supporting <code>Range: bytes=start-end</code> (HTTP 206), 64 MiB LRU block cache, and head/tail MP4/MKV/ZIP preloading so seeking is instant in VLC, MPV, MX Player, or browsers.
         </p>
         <div class="code-wrap">
           <div class="code-head"><span>Stream or inspect a remote archive</span><button class="copy-btn">Copy</button></div>
@@ -837,13 +837,13 @@ python tgfs.py stream-extract /Backups/archive.zip docs/readme.md ./readme.md</c
       <section id="security">
         <h2>AES-256-GCM &amp; Sync</h2>
         <p>
-          Every <code>TGFS2</code> file uses a 256-bit local master key stored outside the repository (<code>~/.config/teledrive-mcp/</code>) with per-file random salt/nonce and per-512 KiB chunk authentication tags. Without your local keyfile, Telegram messages are indistinguishable from random noise.
+          Every <code>TGFS2</code> file uses a 256-bit local master key stored outside the repository (<code>~/.gemini/config/.vault_key</code>) with per-file random salt/nonce and per-4 MiB chunk authentication tags. Without your local keyfile, Telegram messages are indistinguishable from random noise.
         </p>
       </section>
 
       <footer>
         <span>ManCloud &mdash; Open Source Telegram Cloud &amp; WebDAV</span>
-        <a href="https://github.com/supportaureliafx/mancloud" target="_blank" rel="noopener">github.com/supportaureliafx/mancloud</a>
+        <a href="https://github.com/manbuildss/mancloud" target="_blank" rel="noopener">github.com/manbuildss/mancloud</a>
       </footer>
     </main>
 

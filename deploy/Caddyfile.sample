@@ -1,0 +1,10 @@
+# Replace drive.example.com with your domain (Caddy auto-provisions TLS + HTTP/2 + HTTP/3 QUIC)
+drive.example.com {
+    reverse_proxy 127.0.0.1:8091 {
+        flush_interval -1
+        transport http {
+            keepalive 30s
+            keepalive_idle_conns 64
+        }
+    }
+}

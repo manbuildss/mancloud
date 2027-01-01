@@ -1,0 +1,17 @@
+[Unit]
+Description=ManCloud (teledrive-mcp) 24/7 Streaming & WebDAV Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/mancloud/teledrive-mcp
+Environment=TGFS_CACHE_MB=512
+# Set TGFS_PUBLIC_URL=https://your-domain-or-tailnet.ts.net
+ExecStart=/usr/bin/python3 /opt/mancloud/teledrive-mcp/tgfs.py serve --host 127.0.0.1 8091
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

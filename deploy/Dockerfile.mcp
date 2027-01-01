@@ -1,0 +1,23 @@
+FROM python:3.12-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    zstd ffmpeg ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY teledrive-mcp/ /app/teledrive-mcp/
+
+RUN pip install --no-cache-dir telethon cryptography pillow tgcrypto uvloop
+
+ENV TGFS_DATA_DIR=/data \
+    TGFS_VAULT_KEY=/keys/.vault_key \
+    TGFS_CACHE_MB=512 \
+    OPENSSL_CONF=/dev/null
+
+VOLUME ["/data", "/keys"]
+EXPOSE 8091
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8091/healthz || exit 1
+
+CMD ["python", "/app/teledrive-mcp/tgfs.py", "serve", "--host", "0.0.0.0", "8091"]

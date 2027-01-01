@@ -8,6 +8,8 @@ Streaming & Selective Archive Engine for TGFS / teledrive-mcp.
 
 import asyncio
 import base64
+import gzip
+import hashlib
 import io
 import json
 import mimetypes
@@ -29,7 +31,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 MAGIC_V2 = b"TGFS2"
 CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB plaintext chunk
 FRAME_SIZE = 12 + 4 + CHUNK_SIZE + 16  # 4,194,336 bytes per full TGFS2 frame
-DEFAULT_CACHE_BYTES = 64 * 1024 * 1024  # 64 MiB mobile-safe RAM LRU cap
+DEFAULT_CACHE_BYTES = max(16, int(os.environ.get("TGFS_CACHE_MB", "64"))) * 1024 * 1024
 
 
 def tgfs2_frame_span(chunk_idx: int, plain_size: int) -> tuple[int, int, int]:
@@ -442,22 +444,30 @@ class StreamingHTTPServer:
             self._server = None
         self.cache.close()
 
+    def _public_base(self) -> str:
+        pub = os.environ.get("TGFS_PUBLIC_URL", "").strip().rstrip("/")
+        return pub if pub else f"http://{self.host}:{self.port}"
+
     def stream_url(self, remote_path: str) -> str:
-        return f"http://{self.host}:{self.port}/stream{quote(remote_path)}?token={self.token}"
+        return f"{self._public_base()}/stream{quote(remote_path)}?token={self.token}"
 
     def thumb_url(self, remote_path: str) -> str:
-        return f"http://{self.host}:{self.port}/thumb{quote(remote_path)}?token={self.token}"
+        return f"{self._public_base()}/thumb{quote(remote_path)}?token={self.token}"
 
     def dav_url(self, remote_path: str = "/") -> str:
         norm = "/" + remote_path.strip("/")
         suffix = "/" if norm == "/" else quote(norm)
-        return f"http://{self.host}:{self.port}/dav{suffix}?token={self.token}"
+        return f"{self._public_base()}/dav{suffix}?token={self.token}"
 
     def _check_auth(self, qs: dict, headers: dict[str, str]) -> bool:
         req_token = (qs.get("token") or [""])[0] or headers.get("x-tgfs-token", "")
         if req_token and secrets.compare_digest(req_token, self.token):
             return True
         auth_hdr = headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            btok = auth_hdr[7:].strip()
+            if btok and secrets.compare_digest(btok, self.token):
+                return True
         if auth_hdr.lower().startswith("basic "):
             try:
                 decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="replace")
@@ -469,28 +479,66 @@ class StreamingHTTPServer:
                 pass
         return False
 
-    async def _send_json(self, writer: asyncio.StreamWriter, payload: object, status: int = 200) -> None:
-        body = json.dumps(payload, indent=2).encode("utf-8")
+    async def _send_json(
+        self,
+        writer: asyncio.StreamWriter,
+        payload: object,
+        status: int = 200,
+        req_headers: dict[str, str] | None = None,
+        keep_alive: bool = False,
+        enable_etag: bool = False,
+    ) -> None:
+        raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        hdrs = req_headers or {}
+        extra = ""
+        if enable_etag:
+            etag = f'"{hashlib.sha256(raw_body).hexdigest()[:16]}"'
+            extra += f"ETag: {etag}\r\nCache-Control: no-cache\r\n"
+            if hdrs.get("if-none-match", "").strip() == etag:
+                conn_hdr = "keep-alive" if keep_alive else "close"
+                res = (
+                    f"HTTP/1.1 304 Not Modified\r\n"
+                    f"{extra}"
+                    f"Connection: {conn_hdr}\r\n\r\n"
+                ).encode("ascii")
+                writer.write(res)
+                await writer.drain()
+                return
+
+        if len(raw_body) > 512 and "gzip" in hdrs.get("accept-encoding", "").lower():
+            body = gzip.compress(raw_body, compresslevel=5)
+            extra += "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        else:
+            body = raw_body
+        conn_hdr = "keep-alive" if keep_alive else "close"
         hdr = (
             f"HTTP/1.1 {status} OK\r\n"
             f"Content-Type: application/json; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
-            f"Connection: close\r\n\r\n"
+            f"{extra}"
+            f"Connection: {conn_hdr}\r\n\r\n"
         ).encode("ascii")
         writer.write(hdr + body)
         await writer.drain()
 
     async def _send_error(
-        self, writer: asyncio.StreamWriter, code: int, reason: str, body_text: str | None = None, extra_headers: str = ""
+        self,
+        writer: asyncio.StreamWriter,
+        code: int,
+        reason: str,
+        body_text: str | None = None,
+        extra_headers: str = "",
+        keep_alive: bool = False,
     ) -> None:
         safe_reason = reason.replace("\r", " ").replace("\n", " ")
         body = (body_text if body_text is not None else safe_reason).encode("utf-8", errors="replace")
+        conn_hdr = "keep-alive" if keep_alive else "close"
         hdr = (
             f"HTTP/1.1 {code} {safe_reason}\r\n"
             f"Content-Type: text/plain; charset=utf-8\r\n"
             f"Content-Length: {len(body)}\r\n"
             f"{extra_headers}"
-            f"Connection: close\r\n\r\n"
+            f"Connection: {conn_hdr}\r\n\r\n"
         ).encode("ascii")
         writer.write(hdr + body)
         await writer.drain()
@@ -636,7 +684,7 @@ class StreamingHTTPServer:
                 await self._send_error(writer, 400, "Bad Request")
                 return True
             if clen > 0:
-                await reader.readexactly(clen)
+                await asyncio.wait_for(reader.readexactly(clen), timeout=15.0)
             depth = headers.get("depth", "1").strip().lower()
             target_item: dict | None = None
             children: list[dict] = []
@@ -740,7 +788,8 @@ class StreamingHTTPServer:
             if headers.get("expect", "").lower() == "100-continue":
                 writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                 await writer.drain()
-            suffix = Path(norm).suffix or ".bin"
+            raw_suffix = Path(norm).suffix
+            suffix = raw_suffix if (raw_suffix and len(raw_suffix.encode("utf-8")) <= 32) else ".bin"
             fd, tmp_name = tempfile.mkstemp(prefix="tg-dav-put-", suffix=suffix)
             os.close(fd)
             tmp_path = Path(tmp_name)
@@ -788,7 +837,11 @@ class StreamingHTTPServer:
                                 raise EOFError("Client disconnected during PUT")
                             fout.write(chunk)
                             remaining -= len(chunk)
-                await self.upload_handler(norm, tmp_path)
+                try:
+                    await self.upload_handler(norm, tmp_path)
+                except IsADirectoryError:
+                    await self._send_error(writer, 405, "Method Not Allowed")
+                    return True
             finally:
                 tmp_path.unlink(missing_ok=True)
             writer.write(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -874,7 +927,7 @@ class StreamingHTTPServer:
             return
 
         try:
-            lines = raw_req.decode("latin-1").split("\r\n")
+            lines = raw_req.decode("utf-8", errors="replace").split("\r\n")
             req_line = lines[0].split()
             if len(req_line) < 2:
                 await self._send_error(writer, 400, "Bad Request")
@@ -893,6 +946,10 @@ class StreamingHTTPServer:
 
             parsed = urlparse(target)
             qs = parse_qs(parsed.query)
+            if parsed.path == "/healthz" and method == "GET":
+                await self._send_json(writer, {"ok": True}, req_headers=headers)
+                return
+
             if not self._check_auth(qs, headers):
                 if parsed.path.startswith("/dav"):
                     await self._send_error(
@@ -905,12 +962,31 @@ class StreamingHTTPServer:
                     await self._send_error(writer, 403, "Forbidden")
                 return
 
+            if parsed.path == "/api/health" and method == "GET":
+                st = self.stats_resolver() if self.stats_resolver is not None else {}
+                await self._send_json(
+                    writer,
+                    {
+                        "ok": True,
+                        "cache_bytes": getattr(self.cache, "_current_bytes", 0),
+                        "cache_max_bytes": getattr(self.cache, "_max_bytes", 0),
+                        "stats": st,
+                    },
+                    req_headers=headers,
+                )
+                return
+
             if parsed.path == "/api/list" and method == "GET":
                 if self.ls_resolver is None:
                     await self._send_error(writer, 501, "Not Implemented")
                     return
                 prefix = (qs.get("prefix") or ["/"])[0]
-                await self._send_json(writer, _direct_children(self.ls_resolver(prefix), prefix))
+                await self._send_json(
+                    writer,
+                    _direct_children(self.ls_resolver(prefix), prefix),
+                    req_headers=headers,
+                    enable_etag=True,
+                )
                 return
 
             if parsed.path == "/api/search" and method == "GET":
@@ -918,7 +994,7 @@ class StreamingHTTPServer:
                     await self._send_error(writer, 501, "Not Implemented")
                     return
                 q = (qs.get("q") or [""])[0]
-                await self._send_json(writer, self.search_resolver(q))
+                await self._send_json(writer, self.search_resolver(q), req_headers=headers)
                 return
 
             if parsed.path == "/api/recent" and method == "GET":
@@ -930,14 +1006,14 @@ class StreamingHTTPServer:
                 except ValueError:
                     await self._send_error(writer, 400, "Bad Request")
                     return
-                await self._send_json(writer, self.recent_resolver(lim))
+                await self._send_json(writer, self.recent_resolver(lim), req_headers=headers, enable_etag=True)
                 return
 
             if parsed.path == "/api/stats" and method == "GET":
                 if self.stats_resolver is None:
                     await self._send_error(writer, 501, "Not Implemented")
                     return
-                await self._send_json(writer, self.stats_resolver())
+                await self._send_json(writer, self.stats_resolver(), req_headers=headers, enable_etag=True)
                 return
 
             if parsed.path == "/api/rename" and method == "POST":
@@ -1099,6 +1175,10 @@ class StreamingHTTPServer:
             ctype = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
             content_len = 0 if total_size == 0 else (end - start + 1)
 
+            if total_size > 0 and Path(clean_name).suffix.lower() in (".mp4", ".mkv", ".mov", ".webm", ".zip", ".pdf"):
+                if hasattr(self.cache, "preload_head_tail"):
+                    self.cache.preload_head_tail(remote_path, total_size)
+
             status_line = "HTTP/1.1 206 Partial Content\r\n" if is_partial else "HTTP/1.1 200 OK\r\n"
             etag = self._item_etag(meta)
             lastmod = _http_date(meta.get("created_at"))
@@ -1120,7 +1200,7 @@ class StreamingHTTPServer:
             if method == "HEAD" or content_len == 0:
                 return
 
-            sub_size = 128 * 1024
+            sub_size = 512 * 1024 if content_len >= 4 * 1024 * 1024 else 128 * 1024
             cursor = start
             while cursor <= end:
                 sub_end = min(end, cursor + sub_size - 1)

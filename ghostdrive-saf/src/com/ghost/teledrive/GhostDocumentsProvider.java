@@ -155,10 +155,19 @@ public class GhostDocumentsProvider extends DocumentsProvider {
         return sb.toString();
     }
 
-    private byte[] httpGetBytes(String fullUrl) throws IOException {
+    private HttpURLConnection openAuthedConn(String fullUrl, int connectMs, int readMs) throws IOException {
         HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(15000);
+        conn.setConnectTimeout(connectMs);
+        conn.setReadTimeout(readMs);
+        String tok = getToken();
+        if (!tok.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + tok);
+        }
+        return conn;
+    }
+
+    private byte[] httpGetBytes(String fullUrl) throws IOException {
+        HttpURLConnection conn = openAuthedConn(fullUrl, 5000, 15000);
         try {
             int code = conn.getResponseCode();
             if (code == 404) throw new FileNotFoundException("Not found: " + fullUrl);
@@ -177,9 +186,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     }
 
     private void httpDownloadToFile(String fullUrl, File dest) throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
-        conn.setConnectTimeout(10000);
-        conn.setReadTimeout(60000);
+        HttpURLConnection conn = openAuthedConn(fullUrl, 10000, 60000);
         try {
             int code = conn.getResponseCode();
             if (code == 404) throw new FileNotFoundException("Not found: " + fullUrl);
@@ -200,9 +207,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     private byte[] httpPostJson(String endpoint, JSONObject body) throws IOException {
         String fullUrl = getBaseUrl() + endpoint + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
         byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
-        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(15000);
+        HttpURLConnection conn = openAuthedConn(fullUrl, 5000, 15000);
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
@@ -227,12 +232,14 @@ public class GhostDocumentsProvider extends DocumentsProvider {
 
     private String guessMime(String remotePath, boolean isFolder) {
         if (isFolder) return Document.MIME_TYPE_DIR;
-        String clean = remotePath.endsWith(".enc")
-                ? remotePath.substring(0, remotePath.length() - 4)
-                : remotePath;
+        int slash = remotePath.lastIndexOf('/');
+        String name = (slash >= 0) ? remotePath.substring(slash + 1) : remotePath;
+        String clean = name.endsWith(".enc")
+                ? name.substring(0, name.length() - 4)
+                : name;
         int dot = clean.lastIndexOf('.');
         if (dot >= 0 && dot < clean.length() - 1) {
-            String ext = clean.substring(dot + 1).toLowerCase();
+            String ext = clean.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
             String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
             if (mime != null) return mime;
         }
@@ -270,12 +277,13 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                         | Document.FLAG_SUPPORTS_DELETE;
             }
         } else {
+            String mime = guessMime(rp, isFolder);
             flags |= Document.FLAG_SUPPORTS_WRITE
                     | Document.FLAG_SUPPORTS_RENAME
                     | Document.FLAG_SUPPORTS_MOVE
                     | Document.FLAG_SUPPORTS_COPY
                     | Document.FLAG_SUPPORTS_DELETE;
-            if (!thumbPath.isEmpty()) {
+            if (!thumbPath.isEmpty() || mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/")) {
                 flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
             }
         }
@@ -530,9 +538,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
 
                         private void openStreamAt(long offset) throws IOException {
                             closeStream();
-                            HttpURLConnection conn = (HttpURLConnection) new URL(streamUrl).openConnection();
-                            conn.setConnectTimeout(10000);
-                            conn.setReadTimeout(60000);
+                            HttpURLConnection conn = openAuthedConn(streamUrl, 10000, 60000);
                             conn.setRequestProperty("Range", "bytes=" + offset + "-");
                             int code = conn.getResponseCode();
                             if (code != 206 && !(code == 200 && offset == 0)) {
@@ -552,37 +558,50 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                         @Override
                         public int onRead(long offset, int size, byte[] data) throws ErrnoException {
                             if (size <= 0 || offset >= totalSize) return 0;
-                            try {
-                                if (activeIn == null || offset < currentPos || (offset - currentPos) > 524288L) {
-                                    openStreamAt(offset);
-                                } else if (offset > currentPos) {
-                                    long toSkip = offset - currentPos;
-                                    while (toSkip > 0) {
-                                        long skipped = activeIn.skip(toSkip);
-                                        if (skipped <= 0) {
-                                            if (activeIn.read() < 0) {
-                                                openStreamAt(offset);
-                                                break;
+                            int expected = (int) Math.min(size, totalSize - offset);
+                            int totalRead = 0;
+                            long[] backoffs = new long[] {250L, 750L, 2000L};
+                            for (int attempt = 0; attempt <= backoffs.length; attempt++) {
+                                long curOffset = offset + totalRead;
+                                try {
+                                    if (activeIn == null || curOffset < currentPos || (curOffset - currentPos) > 524288L) {
+                                        openStreamAt(curOffset);
+                                    } else if (curOffset > currentPos) {
+                                        long toSkip = curOffset - currentPos;
+                                        while (toSkip > 0) {
+                                            long skipped = activeIn.skip(toSkip);
+                                            if (skipped <= 0) {
+                                                if (activeIn.read() < 0) {
+                                                    openStreamAt(curOffset);
+                                                    break;
+                                                }
+                                                skipped = 1;
                                             }
-                                            skipped = 1;
+                                            toSkip -= skipped;
+                                            currentPos += skipped;
                                         }
-                                        toSkip -= skipped;
-                                        currentPos += skipped;
+                                    }
+                                    while (totalRead < expected) {
+                                        int n = activeIn.read(data, totalRead, expected - totalRead);
+                                        if (n < 0) break;
+                                        totalRead += n;
+                                        currentPos += n;
+                                    }
+                                    return totalRead;
+                                } catch (Exception e) {
+                                    closeStream();
+                                    if (attempt >= backoffs.length) {
+                                        throw new ErrnoException("onRead", OsConstants.EIO, e);
+                                    }
+                                    try {
+                                        Thread.sleep(backoffs[attempt]);
+                                    } catch (InterruptedException ie) {
+                                        Thread.currentThread().interrupt();
+                                        throw new ErrnoException("onRead", OsConstants.EIO, ie);
                                     }
                                 }
-                                int expected = (int) Math.min(size, totalSize - offset);
-                                int totalRead = 0;
-                                while (totalRead < expected) {
-                                    int n = activeIn.read(data, totalRead, expected - totalRead);
-                                    if (n < 0) break;
-                                    totalRead += n;
-                                    currentPos += n;
-                                }
-                                return totalRead;
-                            } catch (Exception e) {
-                                closeStream();
-                                throw new ErrnoException("onRead", OsConstants.EIO, e);
                             }
+                            return totalRead;
                         }
 
                         @Override
@@ -675,7 +694,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                                     long len = finalTmp.length();
                                     HttpURLConnection conn = (HttpURLConnection) new URL(putUrl).openConnection();
                                     conn.setConnectTimeout(10000);
-                                    conn.setReadTimeout(300000);
+                                    conn.setReadTimeout(1800000);
                                     conn.setRequestMethod("PUT");
                                     conn.setDoOutput(true);
                                     conn.setFixedLengthStreamingMode(len);

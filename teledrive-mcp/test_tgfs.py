@@ -1465,6 +1465,334 @@ class TestPowerups(BaseTGFSTestCase):
         out = asyncio.run(_run())
         self.assertEqual(out, data[100 : chunk_sz * 2 + 201])
 
+    def test_channel_forward_index_and_caption_rename(self) -> None:
+        from datetime import datetime, timezone
+
+        # 1. Raw forwarded movie without tgfs: caption -> /Forwarded/Nosferatu.mkv
+        fwd_msg = SimpleNamespace(
+            id=9001,
+            media=True,
+            file=SimpleNamespace(name="Nosferatu.mkv", size=2_700_000_000, ext=".mkv"),
+            message="",
+            raw_text="",
+            date=datetime.now(timezone.utc),
+        )
+        res1 = tgfs._index_channel_message(fwd_msg)
+        self.assertEqual(res1["action"], "indexed")
+        self.assertEqual(res1["remote_path"], "/Forwarded/Nosferatu.mkv")
+        stat1 = tgfs.db_stat("/Forwarded/Nosferatu.mkv")
+        self.assertEqual(stat1["size"], 2_700_000_000)
+        self.assertEqual(stat1["encrypted"], 0)
+
+        # 2. User edits caption in Telegram -> tgfs:/vault/nosferatu.mkv -> renames automatically
+        edited_msg = SimpleNamespace(
+            id=9001,
+            media=True,
+            file=SimpleNamespace(name="Nosferatu.mkv", size=2_700_000_000, ext=".mkv"),
+            message="tgfs:/vault/nosferatu.mkv",
+            raw_text="tgfs:/vault/nosferatu.mkv",
+            date=datetime.now(timezone.utc),
+        )
+        res2 = tgfs._index_channel_message(edited_msg)
+        self.assertEqual(res2["action"], "renamed")
+        self.assertEqual(res2["from"], "/Forwarded/Nosferatu.mkv")
+        self.assertEqual(res2["to"], "/vault/nosferatu.mkv")
+        with self.assertRaises(FileNotFoundError):
+            tgfs.db_stat("/Forwarded/Nosferatu.mkv")
+        self.assertEqual(tgfs.db_stat("/vault/nosferatu.mkv")["msg_id"], 9001)
+
+        # 3. Snapshots & multipart chunks must be skipped
+        snap_msg = SimpleNamespace(
+            id=9002,
+            media=True,
+            file=SimpleNamespace(name="tgfs.db.zst.enc", size=1234, ext=".enc"),
+            message=f"{tgfs.SNAPSHOT_CAPTION} rev=5",
+            raw_text=f"{tgfs.SNAPSHOT_CAPTION} rev=5",
+            date=datetime.now(timezone.utc),
+        )
+        part_msg = SimpleNamespace(
+            id=9003,
+            media=True,
+            file=SimpleNamespace(name="movie.mkv.part001", size=1000, ext=".part001"),
+            message="tgfs:/vault/movie.mkv [part 1/2]",
+            raw_text="tgfs:/vault/movie.mkv [part 1/2]",
+            date=datetime.now(timezone.utc),
+        )
+        self.assertIsNone(tgfs._index_channel_message(snap_msg))
+        self.assertIsNone(tgfs._index_channel_message(part_msg))
+
+        # 4. Local db_move must NOT be reverted by non-edit scan
+        tgfs.db_mkdir("/Movies")
+        tgfs.db_move("/vault/nosferatu.mkv", "/Movies")
+        self.assertIsNone(tgfs._index_channel_message(edited_msg, is_edit=False))
+        self.assertEqual(tgfs.db_stat("/Movies/nosferatu.mkv")["msg_id"], 9001)
+
+        # 5. Empty/dots caption without file.name falls back safely to /Forwarded/tg_<id>.jpg
+        dots_msg = SimpleNamespace(
+            id=9004,
+            media=True,
+            file=SimpleNamespace(name=None, size=5000, ext=".jpg"),
+            message="...",
+            raw_text="...",
+            date=datetime.now(timezone.utc),
+        )
+        res_dots = tgfs._index_channel_message(dots_msg)
+        self.assertEqual(res_dots["remote_path"], "/Forwarded/tg_9004.jpg")
+
+        # 6. Space after tgfs: and parent-is-file protection
+        space_msg = SimpleNamespace(
+            id=9005,
+            media=True,
+            file=SimpleNamespace(name="clip.mp4", size=1000, ext=".mp4"),
+            message="tgfs: /vault/clip.mp4",
+            raw_text="tgfs: /vault/clip.mp4",
+            date=datetime.now(timezone.utc),
+        )
+        res_space = tgfs._index_channel_message(space_msg)
+        self.assertEqual(res_space["remote_path"], "/vault/clip.mp4")
+
+        under_file = SimpleNamespace(
+            id=9006,
+            media=True,
+            file=SimpleNamespace(name="bad.txt", size=100, ext=".txt"),
+            message="tgfs:/vault/clip.mp4/bad.txt",
+            raw_text="tgfs:/vault/clip.mp4/bad.txt",
+            date=datetime.now(timezone.utc),
+        )
+        self.assertIsNone(tgfs._index_channel_message(under_file))
+
+        # 7. Folder-prefix caption (tgfs:/Docs/) + non-video types (PDF, APK, Photo, Audio)
+        pdf_msg = SimpleNamespace(
+            id=9007,
+            media=True,
+            file=SimpleNamespace(name="jee_notes.pdf", size=120000, ext=".pdf"),
+            message="tgfs:/Docs/",
+            raw_text="tgfs:/Docs/",
+            date=datetime.now(timezone.utc),
+        )
+        self.assertEqual(tgfs._index_channel_message(pdf_msg)["remote_path"], "/Docs/jee notes.pdf")
+
+        apk_msg = SimpleNamespace(
+            id=9008,
+            media=True,
+            file=SimpleNamespace(name="AppFlowy.apk", size=236_000_000, ext=".apk"),
+            message="",
+            raw_text="",
+            date=datetime.now(timezone.utc),
+        )
+        self.assertEqual(tgfs._index_channel_message(apk_msg)["remote_path"], "/Forwarded/AppFlowy.apk")
+
+        photo_msg = SimpleNamespace(
+            id=9009,
+            media=True,
+            file=SimpleNamespace(name=None, size=45000, ext=".jpg"),
+            message="wallpaper",
+            raw_text="wallpaper",
+            date=datetime.now(timezone.utc),
+        )
+        self.assertEqual(tgfs._index_channel_message(photo_msg)["remote_path"], "/Forwarded/wallpaper.jpg")
+
+        # 8. WebPage link previews & stickers must be skipped
+        class MessageMediaWebPage:
+            pass
+
+        webpage_msg = SimpleNamespace(
+            id=9010,
+            media=MessageMediaWebPage(),
+            file=SimpleNamespace(name=None, size=12000, ext=".jpg"),
+            message="https://example.com",
+            raw_text="https://example.com",
+            date=datetime.now(timezone.utc),
+        )
+        sticker_msg = SimpleNamespace(
+            id=9011,
+            media=True,
+            sticker=True,
+            file=SimpleNamespace(name="sticker.webp", size=8000, ext=".webp"),
+            message="",
+            raw_text="",
+            date=datetime.now(timezone.utc),
+        )
+        self.assertIsNone(tgfs._index_channel_message(webpage_msg))
+        self.assertIsNone(tgfs._index_channel_message(sticker_msg))
+
+    def test_auto_clean_aliases_albums_rules_duplicates_and_undo(self) -> None:
+        from datetime import datetime, timezone
+        import tgfs_channel
+
+        # 1. Auto-Clean examples
+        self.assertEqual(
+            tgfs_channel.clean_filename("@HDHub4u_Inception.2010.1080p.BluRay.x265.[Join_t.me_movieshub].mkv"),
+            "Inception (2010) 1080p BluRay x265.mkv",
+        )
+        self.assertEqual(
+            tgfs_channel.clean_filename("@JEEMaterials_HC_Verma_Vol1_Ch05_[Join_@KotaNotes].pdf"),
+            "HC Verma Vol1 Ch05.pdf",
+        )
+        self.assertEqual(
+            tgfs_channel.clean_filename("Revanced_Manager_v1.23.1_arm64-v8a_[t.me_apkmodz].apk"),
+            "Revanced Manager v1.23.1 arm64-v8a.apk",
+        )
+
+        # 2. Alias + custom name routing (@m | Interstellar (2014))
+        m_alias = SimpleNamespace(
+            id=9101,
+            media=True,
+            document=SimpleNamespace(id=555001),
+            file=SimpleNamespace(name="@FastDL_Inter_2014.mkv", size=2_000_000_000, ext=".mkv"),
+            message="@m | Interstellar (2014)",
+            raw_text="@m | Interstellar (2014)",
+            date=datetime.now(timezone.utc),
+        )
+        r_alias = tgfs._index_channel_message(m_alias)
+        self.assertEqual(r_alias["remote_path"], "/Media/Movies/Interstellar (2014).mkv")
+
+        # 3. Duplicate detection (0-byte via tg_media_uid) -> keeps both with (2) + #duplicate
+        m_dup = SimpleNamespace(
+            id=9102,
+            media=True,
+            document=SimpleNamespace(id=555001),
+            file=SimpleNamespace(name="Interstellar.mkv", size=2_000_000_000, ext=".mkv"),
+            message="@m | Interstellar (2014)",
+            raw_text="@m | Interstellar (2014)",
+            date=datetime.now(timezone.utc),
+        )
+        r_dup = tgfs._index_channel_message(m_dup)
+        self.assertEqual(r_dup["duplicate_of"], "/Media/Movies/Interstellar (2014).mkv")
+        self.assertEqual(r_dup["remote_path"], "/Media/Movies/Interstellar (2014) (2).mkv")
+        self.assertIn("duplicate", json.loads(tgfs.db_stat(r_dup["remote_path"])["tags"]))
+
+        # 4. /undo reverts the duplicate index into trash
+        with tgfs.init_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            u_res = tgfs_channel.undo_last_op(conn, mark_dirty_fn=tgfs._mark_db_dirty)
+            conn.commit()
+        self.assertTrue(u_res["undone"])
+        with self.assertRaises(FileNotFoundError):
+            tgfs.db_stat("/Media/Movies/Interstellar (2014) (2).mkv")
+
+        # 5. Grouped album correlation (@phy | Ray Optics Notes -> 01..02)
+        a1 = SimpleNamespace(
+            id=9201,
+            grouped_id=77701,
+            media=True,
+            photo=SimpleNamespace(id=8801),
+            file=SimpleNamespace(name=None, size=40000, ext=".jpg"),
+            message="@phy | Ray Optics Notes",
+            raw_text="@phy | Ray Optics Notes",
+            date=datetime.now(timezone.utc),
+        )
+        a2 = SimpleNamespace(
+            id=9202,
+            grouped_id=77701,
+            media=True,
+            photo=SimpleNamespace(id=8802),
+            file=SimpleNamespace(name=None, size=42000, ext=".jpg"),
+            message="",
+            raw_text="",
+            date=datetime.now(timezone.utc),
+        )
+        alb_res = tgfs._index_album_messages([a2, a1])
+        self.assertEqual(
+            [r["remote_path"] for r in alb_res],
+            ["/Study/Physics/Ray Optics Notes 01.jpg", "/Study/Physics/Ray Optics Notes 02.jpg"],
+        )
+
+        # 6. Per-source forward_origin rule
+        with tgfs.init_db() as conn:
+            conn.execute(
+                "INSERT INTO forward_rules (source_key, target_dir, tags, strip_patterns, strip_channel_tags, enabled, created_at) VALUES (?, ?, ?, ?, 1, 1, ?)",
+                ("ch:999888", "/Books/Tech", '["tech"]', '["free_ebook"]', datetime.now(timezone.utc).isoformat()),
+            )
+            conn.commit()
+        m_rule = SimpleNamespace(
+            id=9301,
+            media=True,
+            fwd_from=SimpleNamespace(from_id=SimpleNamespace(channel_id=999888), from_name=None),
+            document=SimpleNamespace(id=9911),
+            file=SimpleNamespace(name="@TechBooksDaily_DDIA_free_ebook.pdf", size=102400, ext=".pdf"),
+            message="",
+            raw_text="",
+            date=datetime.now(timezone.utc),
+        )
+        r_rule = tgfs._index_channel_message(m_rule)
+        self.assertEqual(r_rule["remote_path"], "/Books/Tech/DDIA.pdf")
+        self.assertIn("tech", json.loads(tgfs.db_stat("/Books/Tech/DDIA.pdf")["tags"]))
+
+    def test_remote_health_bearer_gzip_etag_and_public_url(self) -> None:
+        import gzip
+        import urllib.error
+        import urllib.request
+        import tgfs_stream
+
+        with tgfs.init_db() as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, created_at) VALUES (?, 'file', ?, ?, ?, ?, ?, '2026-01-01T00:00:00Z')",
+                ("/docs/guide.pdf", 801, "[801]", "[1234]", 1234, "e" * 64),
+            )
+            conn.commit()
+
+        async def _run() -> None:
+            cache = tgfs_stream.BoundedLRUBlockCache(lambda *_: b"", prefetch_ahead=0)
+            srv = tgfs_stream.StreamingHTTPServer(
+                cache,
+                tgfs.db_stat,
+                port=0,
+                ls_resolver=tgfs.db_ls,
+                stats_resolver=tgfs.db_stats,
+            )
+            await srv.start()
+            try:
+                base = f"http://{srv.host}:{srv.port}"
+
+                def _checks() -> None:
+                    # 1. Unauthenticated /healthz
+                    with urllib.request.urlopen(f"{base}/healthz") as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertTrue(json.loads(r.read())["ok"])
+
+                    # 2. Bearer header /api/health
+                    req = urllib.request.Request(
+                        f"{base}/api/health",
+                        headers={"Authorization": f"Bearer {srv.token}"},
+                    )
+                    with urllib.request.urlopen(req) as r:
+                        h = json.loads(r.read())
+                        self.assertTrue(h["ok"])
+                        self.assertEqual(h["stats"]["file_count"], 1)
+
+                    # 3. ETag + 304 + gzip on /api/list
+                    req2 = urllib.request.Request(
+                        f"{base}/api/list?prefix=/docs",
+                        headers={"Authorization": f"Bearer {srv.token}", "Accept-Encoding": "gzip"},
+                    )
+                    with urllib.request.urlopen(req2) as r:
+                        etag = r.headers.get("ETag")
+                        self.assertTrue(etag)
+                        raw = r.read()
+                        if r.headers.get("Content-Encoding") == "gzip":
+                            raw = gzip.decompress(raw)
+                        items = json.loads(raw)
+                        self.assertEqual(len(items), 1)
+
+                    req3 = urllib.request.Request(
+                        f"{base}/api/list?prefix=/docs",
+                        headers={"Authorization": f"Bearer {srv.token}", "If-None-Match": etag},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as cm:
+                        urllib.request.urlopen(req3)
+                    self.assertEqual(cm.exception.code, 304)
+
+                    # 4. TGFS_PUBLIC_URL
+                    with patch.dict(os.environ, {"TGFS_PUBLIC_URL": "https://mancloud.ts.net"}):
+                        self.assertTrue(srv.stream_url("/docs/guide.pdf").startswith("https://mancloud.ts.net/stream/"))
+
+                await asyncio.to_thread(_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

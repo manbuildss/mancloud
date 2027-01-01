@@ -9,6 +9,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -17,12 +18,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
+from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
 from telethon.tl.types import InputMessagesFilterPinned
 
@@ -54,6 +57,22 @@ from tgfs_stream import (
     tgfs2_frame_span,
     zip_extract_from_stream,
     zip_list_from_stream,
+)
+from tgfs_channel import (
+    KNOWN_COMMANDS,
+    AlbumBuffer,
+    apply_custom_name_preserving_ext,
+    clean_filename,
+    disambiguate_path,
+    extract_fwd_origin,
+    extract_media_uid,
+    load_aliases,
+    normalize_channel_path,
+    parse_directive_line,
+    record_op,
+    resolve_alias_dir,
+    resolve_msg_raw_filename,
+    undo_last_op,
 )
 
 DATA_DIR = Path(os.environ.get("TGFS_DATA_DIR", Path.home() / ".gemini/teldrive-data"))
@@ -289,10 +308,54 @@ def init_db() -> sqlite3.Connection:
         "archive_entries": "TEXT DEFAULT '[]'",
         "media_meta": "TEXT DEFAULT '{}'",
         "thumb_path": "TEXT DEFAULT ''",
+        "grouped_id": "INTEGER",
+        "tg_media_uid": "TEXT DEFAULT ''",
+        "fwd_origin_key": "TEXT DEFAULT ''",
     }
     for col, col_def in migrations.items():
         if col not in cols:
             conn.execute(f"ALTER TABLE files ADD COLUMN {col} {col_def}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_grouped_id ON files(grouped_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_media_uid ON files(tg_media_uid)")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS aliases (
+            alias TEXT PRIMARY KEY,
+            target_dir TEXT NOT NULL,
+            default_tags TEXT DEFAULT '[]',
+            topic_id INTEGER,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS forward_rules (
+            source_key TEXT PRIMARY KEY,
+            display_name TEXT DEFAULT '',
+            target_dir TEXT NOT NULL,
+            tags TEXT DEFAULT '[]',
+            strip_patterns TEXT DEFAULT '[]',
+            strip_channel_tags INTEGER DEFAULT 1,
+            topic_id INTEGER,
+            enabled INTEGER DEFAULT 1,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS op_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id TEXT DEFAULT '',
+            op_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            undone INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS upload_state (
@@ -983,7 +1046,9 @@ async def _upload_big_file_parallel(client: TelegramClient, entity, src: Path, c
 
     file_size = src.stat().st_size
     total_parts = (file_size + UPLOAD_PART_SIZE - 1) // UPLOAD_PART_SIZE
-    upload_key = hashlib.sha256(f"{remote_key}:{file_size}".encode()).hexdigest()
+    with src.open("rb") as f:
+        head_hex = f.read(64).hex()
+    upload_key = hashlib.sha256(f"{remote_key}:{file_size}:{head_hex}".encode()).hexdigest()
 
     completed: set[int] = set()
     file_id: int | None = None
@@ -1218,18 +1283,19 @@ _THUMB_SEM: asyncio.Semaphore | None = None
 
 async def _get_or_generate_thumb(remote_path: str) -> bytes | None:
     """Return cached encrypted micro-thumbnail, or lazily generate one from bounded head range."""
-    existing = _read_micro_thumb(remote_path)
+    norm = "/" + remote_path.strip("/")
+    existing = _read_micro_thumb(norm)
     if existing:
         return existing
     now_ts = asyncio.get_running_loop().time()
-    neg_until = _THUMB_NEG_CACHE.get(remote_path, 0.0)
+    neg_until = _THUMB_NEG_CACHE.get(norm, 0.0)
     if now_ts < neg_until:
         return None
-    if remote_path in _THUMB_INFLIGHT:
-        return await asyncio.shield(_THUMB_INFLIGHT[remote_path])
+    if norm in _THUMB_INFLIGHT:
+        return await asyncio.shield(_THUMB_INFLIGHT[norm])
 
     try:
-        meta = db_stat(remote_path)
+        meta = db_stat(norm)
     except FileNotFoundError:
         return None
     if meta.get("kind") != "file":
@@ -1238,17 +1304,17 @@ async def _get_or_generate_thumb(remote_path: str) -> bytes | None:
     ext = Path(clean_name).suffix.lower()
     tsize = int(meta.get("size") or 0)
     if tsize <= 0 or (ext not in IMAGE_EXTS and ext not in VIDEO_EXTS and ext not in AUDIO_EXTS):
-        _THUMB_NEG_CACHE[remote_path] = now_ts + 600.0
+        _THUMB_NEG_CACHE[norm] = now_ts + 600.0
         return None
     if ext in IMAGE_EXTS and tsize > 25 * 1024 * 1024:
-        _THUMB_NEG_CACHE[remote_path] = now_ts + 600.0
+        _THUMB_NEG_CACHE[norm] = now_ts + 600.0
         return None
 
     global _THUMB_SEM
     if _THUMB_SEM is None:
         _THUMB_SEM = asyncio.Semaphore(2)
     fut = asyncio.get_running_loop().create_future()
-    _THUMB_INFLIGHT[remote_path] = fut
+    _THUMB_INFLIGHT[norm] = fut
     try:
         async with _THUMB_SEM:
             rt = get_stream_runtime()
@@ -1268,20 +1334,20 @@ async def _get_or_generate_thumb(remote_path: str) -> bytes | None:
                     conn.commit()
                 result = _read_micro_thumb(meta["remote_path"])
             else:
-                _THUMB_NEG_CACHE[remote_path] = asyncio.get_running_loop().time() + 600.0
+                _THUMB_NEG_CACHE[norm] = asyncio.get_running_loop().time() + 600.0
                 result = None
         if not fut.done():
             fut.set_result(result)
         return result
     except Exception:
-        _THUMB_NEG_CACHE[remote_path] = asyncio.get_running_loop().time() + 600.0
+        _THUMB_NEG_CACHE[norm] = asyncio.get_running_loop().time() + 600.0
         if not fut.done():
             fut.set_result(None)
         return None
     finally:
+        _THUMB_INFLIGHT.pop(norm, None)
         if not fut.done():
             fut.set_result(None)
-        _THUMB_INFLIGHT.pop(remote_path, None)
 
 
 def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, dict]:
@@ -1366,29 +1432,32 @@ def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, di
             try:
                 with tempfile.TemporaryDirectory(prefix="tg-thumb-") as tmp:
                     out_webp = Path(tmp) / "thumb.webp"
-                    seek_sec = "1" if (ext in VIDEO_EXTS and float(meta.get("duration", 2) or 2) >= 2) else "0"
-                    for scale, q in ((320, 55), (200, 35)):
-                        cmd = [ffmpeg_bin, "-y"]
-                        if ext in VIDEO_EXTS:
-                            cmd += ["-ss", seek_sec]
-                        cmd += [
-                            "-i",
-                            str(src),
-                            "-an",
-                            "-vframes",
-                            "1",
-                            "-vf",
-                            f"scale='min({scale},iw)':-2",
-                            "-q:v",
-                            str(q),
-                            str(out_webp),
-                        ]
-                        proc = subprocess.run(cmd, capture_output=True, timeout=15)
-                        if proc.returncode == 0 and out_webp.is_file():
-                            candidate = out_webp.read_bytes()
-                            if len(candidate) <= MAX_THUMB_BYTES:
-                                raw_thumb = candidate
-                                break
+                    seeks = ("1", "0") if (ext in VIDEO_EXTS and float(meta.get("duration", 2) or 2) >= 2) else ("0",)
+                    for seek_sec in seeks:
+                        for scale, q in ((320, 55), (200, 35)):
+                            cmd = [ffmpeg_bin, "-y"]
+                            if ext in VIDEO_EXTS:
+                                cmd += ["-ss", seek_sec]
+                            cmd += [
+                                "-i",
+                                str(src),
+                                "-an",
+                                "-vframes",
+                                "1",
+                                "-vf",
+                                f"scale='min({scale},iw)':-2",
+                                "-q:v",
+                                str(q),
+                                str(out_webp),
+                            ]
+                            proc = subprocess.run(cmd, capture_output=True, timeout=15)
+                            if proc.returncode == 0 and out_webp.is_file():
+                                candidate = out_webp.read_bytes()
+                                if len(candidate) <= MAX_THUMB_BYTES:
+                                    raw_thumb = candidate
+                                    break
+                        if raw_thumb is not None:
+                            break
             except Exception:
                 pass
 
@@ -1464,7 +1533,7 @@ async def tg_write(
             resolved_topic = resolve_topic_id(norm, tags=norm_tags, explicit_topic_id=topic_id, cfg=cfg)
             if encrypt:
                 with tempfile.TemporaryDirectory(prefix="tg-enc-") as tmp:
-                    enc_tmp = Path(tmp) / ((src.name or "payload") + ".enc")
+                    enc_tmp = Path(tmp) / "payload.enc"
                     await asyncio.to_thread(encrypt_file, src, enc_tmp)
                     msg_ids, part_sizes = await upload_file_parts(client, entity, enc_tmp, norm, topic_id=resolved_topic)
             else:
@@ -1496,8 +1565,11 @@ async def tg_write(
             _mark_db_dirty(conn)
             conn.commit()
             unref_mids, unref_thumbs = _collect_unreferenced_blobs(conn, [norm] if not old_msg_ids else [], old_msg_ids, [old_thumb] if old_thumb else [])
-        if unref_mids and client is not None:
+        if unref_mids:
             try:
+                if client is None:
+                    client, cfg = await get_client()
+                    owns_client = True
                 if entity is None:
                     entity = await resolve_channel(client, cfg or load_config())
                 await with_flood_retry(client.delete_messages, entity, unref_mids)
@@ -1521,7 +1593,7 @@ async def tg_write(
             "media_meta": media_meta,
             "thumb_path": thumb_path_str,
         }
-    except Exception:
+    except BaseException:
         if thumb_path_str and (dedup_row is None or thumb_path_str != dedup_row.get("thumb_path")):
             Path(thumb_path_str).unlink(missing_ok=True)
         raise
@@ -2394,13 +2466,23 @@ async def tg_offload(
     ext = "zip" if fmt == "zip" else ("tar.zst" if is_dir else "zst")
     remote_name = f"{base}.{ext}" + (".enc" if encrypt else "")
     remote_path = f"/{remote_name}" if remote_base == "/" else f"{remote_base}/{remote_name}"
+    old_msg_ids: list[int] = []
+    old_thumb = ""
+    try:
+        prev = db_stat(remote_path)
+        if prev.get("kind") == "folder":
+            raise IsADirectoryError(f"Remote path is a folder: {remote_path}")
+        old_msg_ids = _parse_msg_ids(prev)
+        old_thumb = prev.get("thumb_path") or ""
+    except FileNotFoundError:
+        pass
     norm_tags = _normalize_tags(tags)
     thumb_path_str, media_meta = _generate_micro_thumb_and_meta(src, remote_path)
     archive_entries: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="tg-offload-") as tmp:
         tmp_dir = Path(tmp)
-        packed = tmp_dir / f"{base}.{ext}"
+        packed = tmp_dir / f"archive.{ext}"
         try:
             if fmt == "zip":
                 with _zipfile.ZipFile(packed, "w", compression=_zipfile.ZIP_DEFLATED) as zf:
@@ -2419,19 +2501,19 @@ async def tg_offload(
                                 zi = _zipfile.ZipInfo.from_file(item, arcname=rel)
                                 zi.compress_type = _zipfile.ZIP_DEFLATED
                                 zi.external_attr = (st_mode & 0xFFFF) << 16
-                                with item.open("rb") as fin:
-                                    zf.writestr(zi, fin.read())
+                                with item.open("rb") as fin, zf.open(zi, "w") as zout:
+                                    shutil.copyfileobj(fin, zout, 4 * 1024 * 1024)
                     else:
                         zi = _zipfile.ZipInfo.from_file(src, arcname=base)
                         zi.compress_type = _zipfile.ZIP_DEFLATED
                         zi.external_attr = (src.stat().st_mode & 0xFFFF) << 16
-                        with src.open("rb") as fin:
-                            zf.writestr(zi, fin.read())
+                        with src.open("rb") as fin, zf.open(zi, "w") as zout:
+                            shutil.copyfileobj(fin, zout, 4 * 1024 * 1024)
                 with _zipfile.ZipFile(packed, "r") as zf:
                     archive_entries = [n for n in zf.namelist() if not n.endswith("/")][:500]
             elif is_dir:
                 import tarfile as _tarfile
-                raw_tar = tmp_dir / f"{base}.tar"
+                raw_tar = tmp_dir / "archive.tar"
                 with _tarfile.open(raw_tar, "w:") as tf:
                     tf.add(src, arcname=base)
                 with _tarfile.open(raw_tar, "r:") as tf:
@@ -2445,7 +2527,7 @@ async def tg_offload(
             plain_size = packed.stat().st_size
             upload_src = packed
             if encrypt:
-                upload_src = tmp_dir / remote_name
+                upload_src = tmp_dir / f"archive.{ext}.enc"
                 encrypt_file(packed, upload_src)
                 packed.unlink(missing_ok=True)
 
@@ -2456,7 +2538,7 @@ async def tg_offload(
                 msg_ids, part_sizes = await upload_file_parts(client, entity, upload_src, remote_path, topic_id=resolved_topic)
             finally:
                 await client.disconnect()
-        except Exception:
+        except BaseException:
             if thumb_path_str:
                 Path(thumb_path_str).unlink(missing_ok=True)
             raise
@@ -2485,8 +2567,24 @@ async def tg_offload(
                     now,
                 ),
             )
-            conn.execute("UPDATE sync_state SET revision = revision + 1, dirty = 1 WHERE id = 1")
+            _mark_db_dirty(conn)
             conn.commit()
+            unref_mids, unref_thumbs = _collect_unreferenced_blobs(
+                conn, [remote_path] if not old_msg_ids else [], old_msg_ids, [old_thumb] if old_thumb else []
+            )
+        if unref_mids:
+            try:
+                c2, cfg2 = await get_client()
+                try:
+                    ent2 = await resolve_channel(c2, cfg2)
+                    await with_flood_retry(c2.delete_messages, ent2, unref_mids)
+                finally:
+                    await c2.disconnect()
+            except Exception:
+                pass
+        for t in unref_thumbs:
+            if t != thumb_path_str:
+                Path(t).unlink(missing_ok=True)
         _invalidate_stream_cache(remote_path)
 
         stub = {
@@ -2606,7 +2704,12 @@ async def tg_hydrate(stub_path: str, target_dir: str | None = None) -> dict:
         return {"restored_to": str(dest_base / safe_name), "sha256_verified": True}
 
 
-async def tg_sync_index(direction: str = "push") -> dict:
+async def tg_sync_index(
+    direction: str = "push",
+    client: TelegramClient | None = None,
+    entity=None,
+    cfg: dict | None = None,
+) -> dict:
     """Push (compress, encrypt, upload & pin) or pull (restore from pinned snapshot) tgfs.db."""
     mode = direction.strip().lower()
     if mode not in ("push", "pull"):
@@ -2619,10 +2722,16 @@ async def tg_sync_index(direction: str = "push") -> dict:
         with tempfile.TemporaryDirectory(prefix="tg-sync-") as tmp:
             tmp_dir = Path(tmp)
             db_copy = tmp_dir / "tgfs.db"
-            src_conn = sqlite3.connect(DB_PATH)
+            src_conn = sqlite3.connect(DB_PATH, timeout=30.0)
             dst_conn = sqlite3.connect(db_copy)
+            push_ts = datetime.now(timezone.utc).isoformat()
             try:
                 src_conn.backup(dst_conn)
+                dst_conn.execute(
+                    "UPDATE sync_state SET dirty = 0, last_pushed_at = ? WHERE id = 1",
+                    (push_ts,),
+                )
+                dst_conn.commit()
             finally:
                 dst_conn.close()
                 src_conn.close()
@@ -2634,9 +2743,14 @@ async def tg_sync_index(direction: str = "push") -> dict:
             sha = sha256_file(zst_path)
             enc_size = enc_path.stat().st_size
 
-            client, cfg = await get_client()
+            owns_client = client is None
+            if owns_client:
+                client, cfg = await get_client()
+            elif cfg is None:
+                cfg = load_config()
             try:
-                entity = await resolve_channel(client, cfg)
+                if entity is None:
+                    entity = await resolve_channel(client, cfg)
                 caption = f"{SNAPSHOT_CAPTION} rev={rev}"
                 msg = await with_flood_retry(
                     client.send_file, entity, str(enc_path), caption=caption, force_document=True
@@ -2660,11 +2774,15 @@ async def tg_sync_index(direction: str = "push") -> dict:
                     except Exception:
                         pass
             finally:
-                await client.disconnect()
+                if owns_client:
+                    await client.disconnect()
 
             now = datetime.now(timezone.utc).isoformat()
             with closing(init_db()) as conn:
-                conn.execute("UPDATE sync_state SET dirty = 0, last_pushed_at = ? WHERE id = 1", (now,))
+                conn.execute(
+                    "UPDATE sync_state SET dirty = 0, last_pushed_at = ? WHERE id = 1 AND revision = ?",
+                    (now, rev),
+                )
                 conn.commit()
 
             return {
@@ -2736,8 +2854,441 @@ async def tg_sync_index(direction: str = "push") -> dict:
 
 
 def _invalidate_stream_cache(remote_path: str) -> None:
+    norm = "/" + remote_path.strip("/")
+    _THUMB_NEG_CACHE.pop(norm, None)
     if _STREAM_RUNTIME is not None:
         _STREAM_RUNTIME.cache.invalidate(remote_path)
+
+
+def _ensure_parent_dirs(conn: sqlite3.Connection, remote_path: str, now: str) -> bool:
+    parts = [p for p in remote_path.strip("/").split("/") if p]
+    cur = ""
+    for part in parts[:-1]:
+        cur = f"{cur}/{part}"
+        row = conn.execute("SELECT kind FROM files WHERE remote_path = ?", (cur,)).fetchone()
+        if row is not None and row["kind"] != "folder":
+            return False
+        if row is None:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, size, sha256, encrypted, created_at) VALUES (?, 'folder', NULL, 0, '', 0, ?)",
+                (cur, now),
+            )
+    return True
+
+
+def _extract_channel_remote_path(
+    msg,
+    conn: sqlite3.Connection | None = None,
+    *,
+    override_caption: str | None = None,
+    batch_dir: str | None = None,
+    batch_tags: list[str] | None = None,
+) -> dict | None:
+    """Resolve routing, cleaned filename, tags, and origin metadata from a Telegram message."""
+    media = getattr(msg, "media", None)
+    if not media or not getattr(msg, "file", None):
+        return None
+    if type(media).__name__ == "MessageMediaWebPage" or getattr(msg, "sticker", None):
+        return None
+    caption = (
+        override_caption
+        if override_caption is not None
+        else (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or "")
+    ).strip()
+    if caption.startswith(SNAPSHOT_CAPTION):
+        return None
+
+    first_line = caption.splitlines()[0].strip() if caption else ""
+    if first_line.startswith("tgfs:") and re.search(r"\s+\[part\s+\d+/\d+\]$", first_line):
+        return None
+
+    aliases_map: dict[str, str] = {}
+    default_dir = "/Forwarded"
+    rule_row = None
+    fwd_key, fwd_name = extract_fwd_origin(msg)
+
+    if conn is not None:
+        aliases_map, default_dir = load_aliases(conn)
+        if fwd_key:
+            rule_row = conn.execute(
+                "SELECT * FROM forward_rules WHERE source_key = ? AND enabled = 1",
+                (fwd_key,),
+            ).fetchone()
+    else:
+        from tgfs_channel import DEFAULT_ALIASES
+        aliases_map = dict(DEFAULT_ALIASES)
+
+    directive = parse_directive_line(first_line, aliases_map)
+    has_directive = bool(
+        directive["explicit_path"]
+        or directive["target_dir"]
+        or directive["custom_name"]
+        or directive["tags"]
+    )
+    raw_fname = resolve_msg_raw_filename(msg, first_line=first_line, has_directive=has_directive)
+    ext = Path(raw_fname).suffix or (getattr(getattr(msg, "file", None), "ext", None) or "")
+
+    strip_ch = bool(rule_row["strip_channel_tags"]) if rule_row is not None else True
+    extra_pats = json.loads(rule_row["strip_patterns"] or "[]") if rule_row is not None else []
+    cleaned_fname = clean_filename(raw_fname, strip_channel_tags=strip_ch, extra_patterns=extra_pats) or raw_fname
+    auto_cleaned = cleaned_fname != raw_fname
+
+    rule_tags = json.loads(rule_row["tags"] or "[]") if rule_row is not None else []
+    merged_tags = sorted(
+        set(
+            _normalize_tags(None)
+            + list(rule_tags)
+            + list(batch_tags or [])
+            + list(directive["tags"])
+            + ([ext.lstrip(".").lower()] if ext else [])
+        )
+    )
+
+    if directive["explicit_path"]:
+        norm = directive["explicit_path"]
+        is_explicit = True
+    else:
+        target_dir = (
+            directive["target_dir"]
+            or batch_dir
+            or (rule_row["target_dir"] if rule_row is not None else None)
+            or default_dir
+            or "/Forwarded"
+        )
+        if directive["custom_name"]:
+            final_name = apply_custom_name_preserving_ext(directive["custom_name"], ext) or cleaned_fname
+            is_explicit = True
+        else:
+            final_name = cleaned_fname
+            is_explicit = bool(directive["target_dir"] or batch_dir or rule_row is not None)
+        norm = normalize_channel_path(f"{target_dir}/{final_name}")
+        if not norm:
+            return None
+
+    return {
+        "remote_path": norm,
+        "is_explicit": is_explicit,
+        "raw_name": raw_fname,
+        "cleaned_name": cleaned_fname,
+        "auto_cleaned": auto_cleaned,
+        "tags": merged_tags,
+        "fwd_origin_key": fwd_key,
+        "fwd_display_name": fwd_name,
+        "media_uid": extract_media_uid(msg),
+        "grouped_id": getattr(msg, "grouped_id", None),
+        "topic_id": rule_row["topic_id"] if rule_row is not None else None,
+    }
+
+
+def _msg_id_in_json_rows(conn: sqlite3.Connection, table: str, mid: int) -> bool:
+    for r in conn.execute(f"SELECT msg_id, msg_ids FROM {table} WHERE msg_id = ? OR msg_ids LIKE ?", (mid, f"%{mid}%")).fetchall():
+        if r["msg_id"] is not None and int(r["msg_id"]) == mid:
+            return True
+        if mid in _parse_msg_ids({"msg_ids": r["msg_ids"]}):
+            return True
+    return False
+
+
+def _index_channel_message(
+    msg,
+    known_msg_ids: set[int] | None = None,
+    is_edit: bool = False,
+    *,
+    override_caption: str | None = None,
+    batch_id: str = "",
+    batch_dir: str | None = None,
+    batch_tags: list[str] | None = None,
+) -> dict | None:
+    """Index a new forwarded channel message or apply caption-edit/reply rename in tgfs.db."""
+    fsize = int(getattr(getattr(msg, "file", None), "size", None) or 0)
+    if fsize <= 0:
+        return None
+    msg_dt = getattr(msg, "date", None)
+    created_at = (
+        msg_dt.astimezone(timezone.utc).isoformat()
+        if msg_dt is not None
+        else datetime.now(timezone.utc).isoformat()
+    )
+    now = datetime.now(timezone.utc).isoformat()
+    mid = int(msg.id)
+
+    with closing(init_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        info = _extract_channel_remote_path(
+            msg,
+            conn=conn,
+            override_caption=override_caption,
+            batch_dir=batch_dir,
+            batch_tags=batch_tags,
+        )
+        if info is None:
+            conn.rollback()
+            return None
+
+        remote_path = info["remote_path"]
+        is_explicit = info["is_explicit"]
+        tags = list(info["tags"])
+        media_uid = info["media_uid"]
+        grouped_id = info["grouped_id"]
+        fwd_key = info["fwd_origin_key"]
+        topic_id = info["topic_id"]
+
+        if _msg_id_in_json_rows(conn, "trash", mid):
+            conn.rollback()
+            return None
+
+        existing = conn.execute(
+            "SELECT remote_path, msg_ids, encrypted, tags FROM files WHERE msg_id = ? AND kind = 'file' ORDER BY created_at DESC LIMIT 1",
+            (mid,),
+        ).fetchone()
+        if existing:
+            ex = dict(existing)
+            mids = _parse_msg_ids(ex)
+            if len(mids) > 1 or int(ex.get("encrypted") or 0) == 1:
+                conn.rollback()
+                return None
+            if ex["remote_path"] == remote_path:
+                conn.rollback()
+                return None
+            if not is_edit and not (ex["remote_path"].startswith("/Forwarded/") and is_explicit):
+                conn.rollback()
+                return None
+
+            esc_target = remote_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+            if conn.execute("SELECT 1 FROM files WHERE remote_path LIKE ? ESCAPE '\\'", (esc_target,)).fetchone():
+                conn.rollback()
+                return None
+
+            coll_row = conn.execute("SELECT kind FROM files WHERE remote_path = ?", (remote_path,)).fetchone()
+            collided = False
+            if coll_row is not None:
+                if coll_row["kind"] == "folder":
+                    conn.rollback()
+                    return None
+                remote_path, collided = disambiguate_path(conn, remote_path)
+
+            if not _ensure_parent_dirs(conn, remote_path, now):
+                conn.rollback()
+                return None
+            old_tags = json.loads(ex.get("tags") or "[]")
+            new_tags = sorted(set(old_tags + tags))
+            conn.execute(
+                "UPDATE files SET remote_path = ?, tags = ? WHERE remote_path = ?",
+                (remote_path, json.dumps(new_tags), ex["remote_path"]),
+            )
+            record_op(
+                conn,
+                "rename",
+                {"old_path": ex["remote_path"], "new_path": remote_path, "old_tags": old_tags, "msg_id": mid},
+                f"Renamed {ex['remote_path']} -> {remote_path}",
+                batch_id=batch_id,
+            )
+            _mark_db_dirty(conn)
+            conn.commit()
+            _invalidate_stream_cache(ex["remote_path"])
+            _invalidate_stream_cache(remote_path)
+            return {
+                "action": "renamed",
+                "from": ex["remote_path"],
+                "to": remote_path,
+                "msg_id": mid,
+                "collided": collided,
+            }
+
+        if known_msg_ids is not None and mid in known_msg_ids:
+            conn.rollback()
+            return None
+        if known_msg_ids is None and _msg_id_in_json_rows(conn, "files", mid):
+            conn.rollback()
+            return None
+
+        duplicate_of: str | None = None
+        if media_uid:
+            dup_row = conn.execute(
+                "SELECT remote_path FROM files WHERE tg_media_uid = ? AND kind = 'file' LIMIT 1",
+                (media_uid,),
+            ).fetchone()
+            if dup_row:
+                duplicate_of = dup_row["remote_path"]
+                if "duplicate" not in tags:
+                    tags = sorted(set(tags + ["duplicate"]))
+
+        esc_target = remote_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+        if conn.execute("SELECT 1 FROM files WHERE remote_path LIKE ? ESCAPE '\\'", (esc_target,)).fetchone():
+            conn.rollback()
+            return None
+
+        collided_with: str | None = None
+        coll = conn.execute(
+            "SELECT kind, msg_ids, encrypted FROM files WHERE remote_path = ?",
+            (remote_path,),
+        ).fetchone()
+        if coll:
+            if coll["kind"] == "folder":
+                conn.rollback()
+                return None
+            collided_with = remote_path
+            remote_path, _ = disambiguate_path(conn, remote_path)
+
+        if not _ensure_parent_dirs(conn, remote_path, now):
+            conn.rollback()
+            return None
+        conn.execute(
+            """
+            INSERT INTO files
+            (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, grouped_id, tg_media_uid, fwd_origin_key, created_at)
+            VALUES (?, 'file', ?, ?, ?, ?, '', 0, ?, ?, '[]', '{}', '', ?, ?, ?, ?)
+            """,
+            (
+                remote_path,
+                mid,
+                json.dumps([mid]),
+                json.dumps([fsize]),
+                fsize,
+                json.dumps(tags),
+                topic_id,
+                int(grouped_id) if grouped_id is not None else None,
+                media_uid,
+                fwd_key,
+                created_at,
+            ),
+        )
+        record_op(
+            conn,
+            "index",
+            {"remote_path": remote_path, "raw_name": info["raw_name"], "msg_id": mid},
+            f"Indexed {remote_path}",
+            batch_id=batch_id,
+        )
+        _mark_db_dirty(conn)
+        conn.commit()
+    _invalidate_stream_cache(remote_path)
+    return {
+        "action": "indexed",
+        "remote_path": remote_path,
+        "raw_name": info["raw_name"],
+        "auto_cleaned": info["auto_cleaned"],
+        "msg_id": mid,
+        "size": fsize,
+        "duplicate_of": duplicate_of,
+        "collided_with": collided_with,
+    }
+
+
+def _index_album_messages(
+    msgs: list,
+    known_msg_ids: set[int] | None = None,
+    *,
+    batch_id: str = "",
+    batch_dir: str | None = None,
+    batch_tags: list[str] | None = None,
+) -> list[dict]:
+    """Correlate a grouped_id album so 1 caption directive applies across all sibling items."""
+    ordered = sorted(msgs, key=lambda m: int(m.id))
+    album_caption = ""
+    for m in ordered:
+        cap = (getattr(m, "message", None) or getattr(m, "raw_text", None) or "").strip()
+        if cap:
+            album_caption = cap.splitlines()[0].strip()
+            break
+
+    gid_batch = batch_id or f"album_{getattr(ordered[0], 'grouped_id', ordered[0].id)}"
+    results: list[dict] = []
+    # Check if album_caption specifies a single custom filename (sequence 01..0N) vs folder
+    with closing(init_db()) as conn:
+        aliases_map, _ = load_aliases(conn)
+    directive = parse_directive_line(album_caption, aliases_map)
+    single_base = None
+    base_dir = directive["target_dir"] or batch_dir
+    if directive["explicit_path"]:
+        p = Path(directive["explicit_path"])
+        base_dir = str(p.parent).replace("\\", "/")
+        single_base = p.stem
+    elif directive["custom_name"]:
+        single_base = Path(directive["custom_name"]).stem
+
+    width = max(2, len(str(len(ordered))))
+    for idx, m in enumerate(ordered, 1):
+        ov_cap = album_caption
+        if single_base and len(ordered) > 1:
+            seq = f"{idx:0{width}d}"
+            ext = (getattr(getattr(m, "file", None), "ext", None) or "")
+            seq_name = f"{single_base} {seq}{ext}"
+            if base_dir and base_dir != "/":
+                ov_cap = f"tgfs:{base_dir.rstrip('/')}/{seq_name}"
+            else:
+                ov_cap = f"tgfs:/{seq_name}"
+        res = _index_channel_message(
+            m,
+            known_msg_ids=known_msg_ids,
+            is_edit=False,
+            override_caption=ov_cap if album_caption else None,
+            batch_id=gid_batch,
+            batch_dir=batch_dir,
+            batch_tags=batch_tags,
+        )
+        if res:
+            if known_msg_ids is not None:
+                known_msg_ids.add(int(m.id))
+            results.append(res)
+    return results
+
+
+async def tg_scan_channel(
+    limit: int = 200,
+    client: TelegramClient | None = None,
+    entity=None,
+    cfg: dict | None = None,
+) -> dict:
+    """Scan recent Telegram channel messages and index forwarded/renamed files into tgfs.db."""
+    owns_client = client is None
+    if owns_client:
+        client, cfg = await get_client()
+    elif cfg is None:
+        cfg = load_config()
+    try:
+        if entity is None:
+            entity = await resolve_channel(client, cfg)
+        known_msg_ids: set[int] = set()
+        with closing(init_db()) as conn:
+            for tbl in ("files", "trash"):
+                for r in conn.execute(f"SELECT msg_id, msg_ids FROM {tbl}").fetchall():
+                    if r["msg_id"] is not None:
+                        known_msg_ids.add(int(r["msg_id"]))
+                    for mid in _parse_msg_ids({"msg_ids": r["msg_ids"]}):
+                        known_msg_ids.add(int(mid))
+        scanned = 0
+        indexed: list[dict] = []
+        renamed: list[dict] = []
+        albums: dict[int, list] = {}
+        singles: list = []
+        async for msg in client.iter_messages(entity, limit=max(1, int(limit))):
+            scanned += 1
+            gid = getattr(msg, "grouped_id", None)
+            if gid:
+                albums.setdefault(int(gid), []).append(msg)
+            else:
+                singles.append(msg)
+
+        for gid_msgs in albums.values():
+            for res in await asyncio.to_thread(_index_album_messages, gid_msgs, known_msg_ids):
+                if res["action"] == "indexed":
+                    indexed.append(res)
+                elif res["action"] == "renamed":
+                    renamed.append(res)
+
+        for msg in reversed(singles):
+            res = await asyncio.to_thread(_index_channel_message, msg, known_msg_ids, False)
+            if res:
+                known_msg_ids.add(int(msg.id))
+                if res["action"] == "indexed":
+                    indexed.append(res)
+                elif res["action"] == "renamed":
+                    renamed.append(res)
+        return {"scanned": scanned, "indexed_count": len(indexed), "renamed_count": len(renamed), "indexed": indexed, "renamed": renamed}
+    finally:
+        if owns_client:
+            await client.disconnect()
 
 
 class StreamingRuntime:
@@ -2755,13 +3306,469 @@ class StreamingRuntime:
         self._lock = asyncio.Lock()
         self._msg_lock = asyncio.Lock()
         self._flood_until = 0.0
+        self._handlers_attached_client_id: int | None = None
+        self._scan_task: asyncio.Task | None = None
+        self._me_id: int | None = None
+        self._bot_reply_ids: deque[int] = deque(maxlen=200)
+        self._album_buffers: dict[int, AlbumBuffer] = {}
+        self._album_lock = asyncio.Lock()
+        self._prune_tasks: set[asyncio.Task] = set()
+        self._batch_dir: str | None = None
+        self._batch_tags: list[str] = []
+        self._batch_id: str = ""
+        self._batch_count: int = 0
+
+    async def _send_channel_reply(
+        self,
+        text: str,
+        *,
+        reply_to: int | None = None,
+        auto_prune_sec: int = 45,
+    ) -> None:
+        if not self.client or not self.entity:
+            return
+        msg_text = text if text.startswith("🤖 ") else f"🤖 {text}"
+        try:
+            sent = await with_flood_retry(
+                self.client.send_message,
+                self.entity,
+                msg_text[:4000],
+                reply_to=reply_to,
+            )
+            if sent and getattr(sent, "id", None):
+                self._bot_reply_ids.append(int(sent.id))
+                if auto_prune_sec > 0:
+                    async def _prune(msg_id: int, delay: int) -> None:
+                        try:
+                            await asyncio.sleep(delay)
+                            if self.client and self.entity and self.client.is_connected():
+                                await self.client.delete_messages(self.entity, [msg_id])
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    t = asyncio.create_task(_prune(int(sent.id), auto_prune_sec))
+                    self._prune_tasks.add(t)
+                    t.add_done_callback(self._prune_tasks.discard)
+        except Exception:
+            pass
+
+    async def _flush_album(self, gid: int) -> None:
+        async with self._album_lock:
+            buf = self._album_buffers.pop(gid, None)
+        if not buf or not buf.messages:
+            return
+        res_list = await asyncio.to_thread(
+            _index_album_messages,
+            buf.messages,
+            None,
+            batch_id=self._batch_id,
+            batch_dir=self._batch_dir,
+            batch_tags=self._batch_tags,
+        )
+        if self._batch_dir and res_list:
+            self._batch_count += len(res_list)
+        dups = [r for r in res_list if r.get("duplicate_of")]
+        if dups:
+            await self._send_channel_reply(
+                f"♻️ Album: {len(res_list)} files indexed ({len(dups)} marked #duplicate). Reply /undo to revert.",
+                reply_to=int(buf.messages[0].id),
+            )
+
+    async def _handle_reply_rename(self, msg) -> bool:
+        text = (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or "").strip()
+        reply_id = getattr(msg, "reply_to_msg_id", None)
+        if not reply_id or not text:
+            return False
+        first_line = text.splitlines()[0].strip()
+        m_rn = re.match(r"^(?:rn|rename)\s*:\s*(.+)$", first_line, flags=re.IGNORECASE)
+        body = m_rn.group(1).strip() if m_rn else first_line
+        if not m_rn and not any(tok.startswith(("@", "/")) for tok in body.split()):
+            return False
+
+        def _do_rename() -> dict | None:
+            with closing(init_db()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT remote_path, msg_id, msg_ids, encrypted, grouped_id, tags FROM files WHERE msg_id = ? AND kind = 'file' LIMIT 1",
+                    (int(reply_id),),
+                ).fetchone()
+                if not row:
+                    conn.rollback()
+                    return None
+                rd = dict(row)
+                if int(rd.get("encrypted") or 0) == 1 and len(_parse_msg_ids(rd)) > 1 and not m_rn:
+                    conn.rollback()
+                    return None
+                aliases_map, _ = load_aliases(conn)
+                d = parse_directive_line(body, aliases_map)
+                if not m_rn and not (d["explicit_path"] or d["target_dir"]):
+                    conn.rollback()
+                    return None
+                cur_p = Path(rd["remote_path"])
+                ext = cur_p.suffix
+                if d["explicit_path"]:
+                    new_path = d["explicit_path"]
+                else:
+                    target_dir = d["target_dir"] or (str(cur_p.parent).replace("\\", "/") or "/")
+                    if d["custom_name"]:
+                        new_name = apply_custom_name_preserving_ext(d["custom_name"], ext) or cur_p.name
+                    elif m_rn and not (d["target_dir"] or d["tags"]):
+                        new_name = apply_custom_name_preserving_ext(body, ext) or cur_p.name
+                    else:
+                        new_name = cur_p.name
+                    new_path = normalize_channel_path(f"{target_dir}/{new_name}")
+                if not new_path:
+                    conn.rollback()
+                    return None
+                esc_target = new_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "/%"
+                if conn.execute("SELECT 1 FROM files WHERE remote_path LIKE ? ESCAPE '\\'", (esc_target,)).fetchone():
+                    conn.rollback()
+                    return None
+                if new_path != rd["remote_path"]:
+                    coll = conn.execute("SELECT kind FROM files WHERE remote_path = ?", (new_path,)).fetchone()
+                    if coll and coll["kind"] == "folder":
+                        conn.rollback()
+                        return None
+                    new_path, _ = disambiguate_path(conn, new_path)
+                now = datetime.now(timezone.utc).isoformat()
+                if not _ensure_parent_dirs(conn, new_path, now):
+                    conn.rollback()
+                    return None
+                old_tags = json.loads(rd.get("tags") or "[]")
+                new_tags = sorted(set(old_tags + d["tags"]))
+                conn.execute(
+                    "UPDATE files SET remote_path = ?, tags = ? WHERE remote_path = ?",
+                    (new_path, json.dumps(new_tags), rd["remote_path"]),
+                )
+                record_op(
+                    conn,
+                    "rename",
+                    {"old_path": rd["remote_path"], "new_path": new_path, "old_tags": old_tags, "msg_id": int(reply_id)},
+                    f"Renamed {rd['remote_path']} -> {new_path}",
+                )
+                _mark_db_dirty(conn)
+                conn.commit()
+                return {"old": rd["remote_path"], "new": new_path, "tags": new_tags}
+
+        res = await asyncio.to_thread(_do_rename)
+        if not res:
+            return False
+        _invalidate_stream_cache(res["old"])
+        _invalidate_stream_cache(res["new"])
+        await self._send_channel_reply(f"✅ Renamed: `{res['new']}`", reply_to=int(msg.id))
+        return True
+
+    async def _handle_channel_command(self, msg) -> bool:
+        text = (getattr(msg, "message", None) or getattr(msg, "raw_text", None) or "").strip()
+        if not text:
+            return False
+        parts = text.split()
+        cmd = parts[0].split("@", 1)[0].lower()
+        if cmd not in KNOWN_COMMANDS:
+            return False
+        args = text[len(parts[0]):].strip()
+        mid = int(msg.id)
+
+        if cmd == "/help":
+            await self._send_channel_reply(
+                "ManCloud Commands:\n"
+                "• `/find <query>` — search files\n"
+                "• `/ls [path]` — list folder\n"
+                "• `/stream` (reply or path) — get stream URL\n"
+                "• `rn: <name> @alias #tag` (reply) — rename & move\n"
+                "• `/alias list | set <name> <dir> | del <name>`\n"
+                "• `/rule list | <@alias> [strip:<pat>]` (reply)\n"
+                "• `/batch start <@alias> | done`\n"
+                "• `/undo` | `/undo_rename`",
+                reply_to=mid,
+            )
+            return True
+
+        if cmd == "/find":
+            if not args:
+                await self._send_channel_reply("Usage: `/find <query>`", reply_to=mid)
+                return True
+            hits = await asyncio.to_thread(db_search, args)
+            if not hits:
+                await self._send_channel_reply(f"No matches for `{args}`.", reply_to=mid)
+                return True
+            ch_id = (self._cfg or {}).get("channel_id")
+            ch_short = str(abs(int(ch_id))).removeprefix("100") if ch_id else ""
+            lines = []
+            for h in hits[:10]:
+                sz_mb = round(int(h.get("size") or 0) / (1024 * 1024), 1)
+                link = f"https://t.me/c/{ch_short}/{h['msg_id']}" if ch_short and h.get("msg_id") else ""
+                lines.append(f"• `{h['remote_path']}` ({sz_mb} MB) {link}".strip())
+            await self._send_channel_reply("\n".join(lines), reply_to=mid)
+            return True
+
+        if cmd == "/ls":
+            prefix = normalize_channel_path(args or "/") or "/"
+            rows = await asyncio.to_thread(db_ls, prefix)
+            if not rows:
+                await self._send_channel_reply(f"Empty: `{prefix}`", reply_to=mid)
+                return True
+            lines = [f"📁 `{prefix}` ({len(rows)} items):"]
+            for r in rows[:25]:
+                icon = "📁" if r["kind"] == "folder" else "📄"
+                lines.append(f"{icon} `{r['remote_path']}`")
+            await self._send_channel_reply("\n".join(lines), reply_to=mid)
+            return True
+
+        if cmd == "/stream":
+            target_path = None
+            reply_id = getattr(msg, "reply_to_msg_id", None)
+            if reply_id and not args:
+                with closing(init_db()) as conn:
+                    r = conn.execute("SELECT remote_path FROM files WHERE msg_id = ? LIMIT 1", (int(reply_id),)).fetchone()
+                    if r:
+                        target_path = r["remote_path"]
+            elif args:
+                try:
+                    target_path = db_stat(args)["remote_path"]
+                except FileNotFoundError:
+                    hits = await asyncio.to_thread(db_search, args)
+                    if hits:
+                        target_path = hits[0]["remote_path"]
+            if not target_path:
+                await self._send_channel_reply("Reply to a file with `/stream` or pass `/stream <path/query>`.", reply_to=mid)
+                return True
+            info = await tg_stream_url(target_path, open_player=False)
+            s_url = info.get("url") or info.get("stream_url") or ""
+            await self._send_channel_reply(f"🎬 `{target_path}`\n`{s_url}`", reply_to=mid, auto_prune_sec=0)
+            return True
+
+        if cmd in ("/undo", "/undo_rename"):
+            def _do_undo():
+                with closing(init_db()) as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    out = undo_last_op(conn, rename_only=(cmd == "/undo_rename"), mark_dirty_fn=_mark_db_dirty)
+                    conn.commit()
+                    return out
+            out = await asyncio.to_thread(_do_undo)
+            for tp in out.get("touched_paths", []):
+                _invalidate_stream_cache(tp)
+            await self._send_channel_reply(
+                f"↩️ Reverted {out.get('count', 0)}: {', '.join(out.get('reverted', []))}" if out.get("undone") else out.get("message", "Nothing to undo."),
+                reply_to=mid,
+            )
+            return True
+
+        if cmd in ("/alias", "/aliases"):
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub == "list":
+                with closing(init_db()) as conn:
+                    amap, ddir = load_aliases(conn)
+                items = [f"`@{k}` -> `{v}`" for k, v in sorted(amap.items())]
+                await self._send_channel_reply(f"Default: `{ddir}`\n" + "\n".join(items[:30]), reply_to=mid)
+                return True
+            if sub == "set" and len(parts) >= 4:
+                ak = parts[2].lstrip("@").lower()
+                adir = normalize_channel_path(parts[3])
+                if not ak or not adir:
+                    await self._send_channel_reply("Usage: `/alias set <name> </Folder>`", reply_to=mid)
+                    return True
+                with closing(init_db()) as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO aliases (alias, target_dir, created_at) VALUES (?, ?, ?)",
+                        (ak, adir, datetime.now(timezone.utc).isoformat()),
+                    )
+                    _mark_db_dirty(conn)
+                    conn.commit()
+                await self._send_channel_reply(f"✅ Alias `@{ak}` -> `{adir}`", reply_to=mid)
+                return True
+            if sub in ("del", "rm") and len(parts) >= 3:
+                ak = parts[2].lstrip("@").lower()
+                with closing(init_db()) as conn:
+                    conn.execute("DELETE FROM aliases WHERE alias = ?", (ak,))
+                    _mark_db_dirty(conn)
+                    conn.commit()
+                await self._send_channel_reply(f"🗑️ Removed alias `@{ak}`", reply_to=mid)
+                return True
+            if sub == "default" and len(parts) >= 3:
+                with closing(init_db()) as conn:
+                    amap, _ = load_aliases(conn)
+                    adir = resolve_alias_dir(parts[2], amap) or normalize_channel_path(parts[2])
+                    if adir:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO aliases (alias, target_dir, created_at) VALUES ('__default__', ?, ?)",
+                            (adir, datetime.now(timezone.utc).isoformat()),
+                        )
+                        _mark_db_dirty(conn)
+                        conn.commit()
+                        await self._send_channel_reply(f"✅ Default forward folder: `{adir}`", reply_to=mid)
+                        return True
+            await self._send_channel_reply("Usage: `/alias list | set <name> </Dir> | del <name> | default <@alias>`", reply_to=mid)
+            return True
+
+        if cmd == "/batch":
+            sub = parts[1].lower() if len(parts) > 1 else "status"
+            if sub == "start" and len(parts) >= 3:
+                with closing(init_db()) as conn:
+                    amap, _ = load_aliases(conn)
+                bdir = resolve_alias_dir(parts[2], amap) or normalize_channel_path(parts[2])
+                if not bdir:
+                    await self._send_channel_reply("Invalid folder/alias.", reply_to=mid)
+                    return True
+                self._batch_dir = bdir
+                self._batch_tags = [t[1:].lower() for t in parts[3:] if t.startswith("#") and len(t) > 1]
+                self._batch_id = f"batch_{uuid.uuid4().hex[:8]}"
+                self._batch_count = 0
+                await self._send_channel_reply(f"📦 Batch started -> `{bdir}` (send files, then `/batch done`)", reply_to=mid)
+                return True
+            if sub in ("done", "stop", "end"):
+                cnt = self._batch_count
+                bdir = self._batch_dir
+                self._batch_dir = None
+                self._batch_tags = []
+                self._batch_id = ""
+                self._batch_count = 0
+                await self._send_channel_reply(f"✅ Batch finished: {cnt} files saved to `{bdir or '/'}`.", reply_to=mid)
+                return True
+            await self._send_channel_reply(f"Batch: `{self._batch_dir or 'inactive'}` ({self._batch_count} files)", reply_to=mid)
+            return True
+
+        if cmd == "/rule":
+            sub = parts[1].lower() if len(parts) > 1 else "list"
+            if sub == "list":
+                with closing(init_db()) as conn:
+                    rules = conn.execute("SELECT source_key, target_dir, strip_patterns FROM forward_rules WHERE enabled = 1").fetchall()
+                if not rules:
+                    await self._send_channel_reply("No forward rules yet. Reply to a forwarded file: `/rule @alias [strip:word]`", reply_to=mid)
+                    return True
+                lines = [f"• `{r['source_key']}` -> `{r['target_dir']}`" for r in rules[:20]]
+                await self._send_channel_reply("\n".join(lines), reply_to=mid)
+                return True
+            reply_id = getattr(msg, "reply_to_msg_id", None)
+            if not reply_id:
+                await self._send_channel_reply("Reply to a forwarded file with `/rule <@alias> [strip:pattern]`.", reply_to=mid)
+                return True
+            with closing(init_db()) as conn:
+                r = conn.execute("SELECT fwd_origin_key FROM files WHERE msg_id = ? LIMIT 1", (int(reply_id),)).fetchone()
+                if not r or not r["fwd_origin_key"]:
+                    await self._send_channel_reply("Replied message has no recorded forward origin.", reply_to=mid)
+                    return True
+                amap, _ = load_aliases(conn)
+                tdir = resolve_alias_dir(parts[1], amap) or normalize_channel_path(parts[1])
+                if not tdir:
+                    await self._send_channel_reply("Invalid target folder/alias.", reply_to=mid)
+                    return True
+                rtags = [t[1:].lower() for t in parts[2:] if t.startswith("#") and len(t) > 1]
+                spats = [t[len("strip:"):] for t in parts[2:] if t.startswith("strip:") and len(t) > 6]
+                conn.execute(
+                    "INSERT OR REPLACE INTO forward_rules (source_key, target_dir, tags, strip_patterns, strip_channel_tags, enabled, created_at) VALUES (?, ?, ?, ?, 1, 1, ?)",
+                    (r["fwd_origin_key"], tdir, json.dumps(rtags), json.dumps(spats), datetime.now(timezone.utc).isoformat()),
+                )
+                _mark_db_dirty(conn)
+                conn.commit()
+            await self._send_channel_reply(f"✅ Rule saved: `{r['fwd_origin_key']}` -> `{tdir}`", reply_to=mid)
+            return True
+
+        return False
 
     async def ensure_connected(self) -> tuple[TelegramClient, object]:
         async with self._lock:
-            if self.client is None or not self.client.is_connected():
-                self.client, cfg = await get_client()
+            if self.client is None or not self.client.is_connected() or self.entity is None:
+                if self.client is not None:
+                    try:
+                        await self.client.disconnect()
+                    except Exception:
+                        pass
+                    self.client = None
+                    self.entity = None
+                c, cfg = await get_client()
+                try:
+                    ent = await resolve_channel(c, cfg)
+                except Exception:
+                    try:
+                        await c.disconnect()
+                    except Exception:
+                        pass
+                    raise
+                self.client = c
                 self._cfg = cfg
-                self.entity = await resolve_channel(self.client, cfg)
+                self.entity = ent
+                self._handlers_attached_client_id = None
+                try:
+                    me = await c.get_me()
+                    self._me_id = int(me.id) if me else None
+                except Exception:
+                    self._me_id = None
+            if self._handlers_attached_client_id != id(self.client) and self.entity is not None:
+                target_entity = self.entity
+
+                async def _on_new_msg(event) -> None:
+                    try:
+                        m = event.message
+                        raw_txt = (getattr(m, "message", None) or getattr(m, "raw_text", None) or "").lstrip()
+                        if int(m.id) in self._bot_reply_ids or raw_txt.startswith("🤖 "):
+                            return
+                        if not getattr(m, "media", None):
+                            if await self._handle_channel_command(m):
+                                return
+                            await self._handle_reply_rename(m)
+                            return
+                        gid = getattr(m, "grouped_id", None)
+                        if gid:
+                            gid_int = int(gid)
+                            async with self._album_lock:
+                                buf = self._album_buffers.get(gid_int)
+                                now_t = asyncio.get_running_loop().time()
+                                if buf is None:
+                                    buf = AlbumBuffer(grouped_id=gid_int, first_seen=now_t)
+                                    self._album_buffers[gid_int] = buf
+                                buf.messages.append(m)
+                                if buf.timer_task and not buf.timer_task.done():
+                                    buf.timer_task.cancel()
+                                elapsed = now_t - buf.first_seen
+                                delay = 0.05 if elapsed >= 3.0 else min(1.2, 3.0 - elapsed)
+
+                                async def _delayed_flush(g: int, d: float) -> None:
+                                    try:
+                                        await asyncio.sleep(d)
+                                        await self._flush_album(g)
+                                    except asyncio.CancelledError:
+                                        pass
+
+                                buf.timer_task = asyncio.create_task(_delayed_flush(gid_int, delay))
+                            return
+
+                        res = await asyncio.to_thread(
+                            _index_channel_message,
+                            m,
+                            None,
+                            False,
+                            batch_id=self._batch_id,
+                            batch_dir=self._batch_dir,
+                            batch_tags=self._batch_tags,
+                        )
+                        if res:
+                            if self._batch_dir:
+                                self._batch_count += 1
+                            if res.get("duplicate_of"):
+                                await self._send_channel_reply(
+                                    f"⚠️ Duplicate of `{res['duplicate_of']}` — saved as `{res['remote_path']}` (`#duplicate`). Reply `/undo` to remove.",
+                                    reply_to=int(m.id),
+                                )
+                            elif res.get("collided_with"):
+                                await self._send_channel_reply(
+                                    f"⚠️ `{res['collided_with']}` already existed — saved as `{res['remote_path']}`.",
+                                    reply_to=int(m.id),
+                                )
+                    except Exception:
+                        pass
+
+                async def _on_edit_msg(event) -> None:
+                    try:
+                        m = event.message
+                        if int(m.id) in self._bot_reply_ids:
+                            return
+                        await asyncio.to_thread(_index_channel_message, m, None, True)
+                    except Exception:
+                        pass
+
+                self.client.add_event_handler(_on_new_msg, events.NewMessage(chats=target_entity))
+                self.client.add_event_handler(_on_edit_msg, events.MessageEdited(chats=target_entity))
+                self._handlers_attached_client_id = id(self.client)
             return self.client, self.entity
 
     @staticmethod
@@ -2780,6 +3787,13 @@ class StreamingRuntime:
         os.chmod(tok_path, 0o600)
         return tok
 
+    async def _startup_scan(self) -> None:
+        try:
+            client, entity = await self.ensure_connected()
+            await tg_scan_channel(limit=200, client=client, entity=entity, cfg=self._cfg)
+        except Exception:
+            pass
+
     async def ensure_server(self) -> StreamingHTTPServer:
         await self.ensure_connected()
         async with self._lock:
@@ -2787,7 +3801,7 @@ class StreamingRuntime:
                 async def _dav_upload(remote_path: str, tmp_path: Path) -> dict:
                     client, entity = await self.ensure_connected()
                     return await tg_write(
-                        str(tmp_path), remote_path, client=client, entity=entity, cfg=self._cfg
+                        str(tmp_path), remote_path, client=client, entity=entity, cfg=self._cfg, encrypt=True
                     )
 
                 async def _dav_delete(remote_path: str) -> dict:
@@ -2815,6 +3829,8 @@ class StreamingRuntime:
                     stats_resolver=db_stats,
                 )
                 await self.server.start()
+                if self._scan_task is None or self._scan_task.done():
+                    self._scan_task = asyncio.create_task(self._startup_scan())
             return self.server
 
     async def _get_message(self, msg_id: int, force_refresh: bool = False):
@@ -2941,6 +3957,27 @@ class StreamingRuntime:
 
     async def close(self) -> None:
         global _STREAM_RUNTIME, _STREAM_RUNTIME_LOOP
+        if self._scan_task is not None and not self._scan_task.done():
+            self._scan_task.cancel()
+            try:
+                await self._scan_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._scan_task = None
+        async with self._album_lock:
+            pending_gids = list(self._album_buffers.keys())
+            for buf in self._album_buffers.values():
+                if buf.timer_task and not buf.timer_task.done():
+                    buf.timer_task.cancel()
+        for gid in pending_gids:
+            try:
+                await self._flush_album(gid)
+            except Exception:
+                pass
+        for t in list(self._prune_tasks):
+            if not t.done():
+                t.cancel()
+        self._prune_tasks.clear()
         if self.server is not None:
             await self.server.stop()
             self.server = None
@@ -2949,6 +3986,7 @@ class StreamingRuntime:
         if self.client is not None:
             await self.client.disconnect()
             self.client = None
+        self.entity = None
         if _STREAM_RUNTIME is self:
             _STREAM_RUNTIME = None
             _STREAM_RUNTIME_LOOP = None
@@ -3081,7 +4119,7 @@ TOOLS = [
     {"name": "tg_read", "description": "Read a remote file (full decrypting download, or fast partial byte/line/tail_lines/inner_path read without downloading the whole file).", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "dest_path": {"type": "string"}, "offset": {"type": "integer"}, "length": {"type": "integer"}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "tail_lines": {"type": "integer"}, "inner_path": {"type": "string"}, "decrypt": {"type": "boolean", "default": True}}, "required": ["remote_path"]}},
     {"name": "tg_grep", "description": "Search text/regex inside remote TGFS files or .zip archives using Range reads.", "inputSchema": {"type": "object", "properties": {"pattern": {"type": "string"}, "remote_path": {"type": "string"}, "prefix": {"type": "string", "default": "/"}, "regex": {"type": "boolean", "default": False}, "ignore_case": {"type": "boolean", "default": False}, "max_matches": {"type": "integer", "default": 50}, "max_scan_mb": {"type": "integer", "default": 64}}, "required": ["pattern"]}},
     {"name": "tg_patch", "description": "Safely patch or append to a remote TGFS file with optional SHA-256 optimistic concurrency check.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "mode": {"type": "string", "enum": ["search_replace", "replace_lines", "append"], "default": "search_replace"}, "old_text": {"type": "string"}, "new_text": {"type": "string", "default": ""}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "append_text": {"type": "string"}, "expected_sha256": {"type": "string"}}, "required": ["remote_path"]}},
-    {"name": "tg_write", "description": "Upload a local file directly to Telegram.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path", "remote_path"]}},
+    {"name": "tg_write", "description": "Upload a local file directly to Telegram (AES-256-GCM encrypted by default).", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}, "encrypt": {"type": "boolean", "default": True}}, "required": ["local_path", "remote_path"]}},
     {"name": "tg_mkdir", "description": "Create a virtual folder in TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_tree", "description": "Show a compact hierarchical tree view of cloud folders with rolled-up file counts and sizes.", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}, "max_depth": {"type": "integer", "default": 3}, "include_files": {"type": "boolean", "default": True}, "output_format": {"type": "string", "enum": ["text", "json"], "default": "text"}}}},
     {"name": "tg_inspect", "description": "Inspect & format PDF (page range), DOCX, XLSX/CSV (Markdown table), PPTX, JSON/TOML, or code outline without downloading the whole file (optional tesseract OCR for images).", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "pages": {"type": "string"}, "sheet": {"type": "string"}, "row_start": {"type": "integer", "default": 1}, "max_rows": {"type": "integer", "default": 50}, "max_cols": {"type": "integer", "default": 20}, "max_chars": {"type": "integer", "default": 16000}, "outline": {"type": "boolean", "default": False}, "line_numbers": {"type": "boolean", "default": False}, "ocr": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
@@ -3098,6 +4136,7 @@ TOOLS = [
     {"name": "tg_stream_url", "description": "Start the live TGFS2 decrypting HTTP Range server (127.0.0.1:8091) on demand and return a token-protected stream URL for VLC/Chrome.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "open_player": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
     {"name": "tg_stream_list", "description": "List entries inside a remote .zip or .zip.enc archive using HTTP Range reads without downloading the whole file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_stream_extract", "description": "Extract a single file from a remote .zip or .zip.enc archive using Range reads without downloading the whole archive.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "inner_path": {"type": "string"}, "dest_path": {"type": "string"}}, "required": ["remote_path", "inner_path", "dest_path"]}},
+    {"name": "tg_scan_channel", "description": "Scan recent Telegram channel messages and index forwarded/caption-renamed files into TGFS index.", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 200}}}},
 ]
 
 
@@ -3196,7 +4235,7 @@ async def run_mcp():
                             expected_sha256=a.get("expected_sha256"),
                         )
                     elif name == "tg_write":
-                        out = await tg_write(a["local_path"], a["remote_path"], tags=a.get("tags"), topic_id=a.get("topic_id"))
+                        out = await tg_write(a["local_path"], a["remote_path"], tags=a.get("tags"), topic_id=a.get("topic_id"), encrypt=bool(a.get("encrypt", True)))
                     elif name == "tg_mkdir":
                         out = db_mkdir(a["remote_path"])
                     elif name == "tg_rm":
@@ -3223,6 +4262,8 @@ async def run_mcp():
                         out = await tg_stream_list(a["remote_path"])
                     elif name == "tg_stream_extract":
                         out = await tg_stream_extract(a["remote_path"], a["inner_path"], a["dest_path"])
+                    elif name == "tg_scan_channel":
+                        out = await tg_scan_channel(limit=int(a.get("limit", 200)))
                     else:
                         raise ValueError(f"Unknown tool: {name}")
                     resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(out, indent=2)}]}}
@@ -3396,6 +4437,9 @@ def main():
                 if _STREAM_RUNTIME is not None:
                     await _STREAM_RUNTIME.close()
         asyncio.run(_run_extract())
+    elif cmd == "scan":
+        limit = int(rest[0]) if rest else 200
+        print(json.dumps(asyncio.run(tg_scan_channel(limit=limit)), indent=2))
     else:
         print(f"Unknown command: {cmd}", file=sys.stderr)
         sys.exit(1)

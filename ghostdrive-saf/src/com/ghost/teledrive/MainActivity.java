@@ -16,8 +16,6 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import org.json.JSONArray;
-
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
@@ -89,8 +87,24 @@ public class MainActivity extends Activity {
         tokenInput = new EditText(this);
         tokenInput.setText(savedToken);
         tokenInput.setSingleLine(true);
-        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         root.addView(tokenInput);
+
+        Button toggleBtn = new Button(this);
+        toggleBtn.setText("Switch Local (127.0.0.1) <-> Remote");
+        toggleBtn.setOnClickListener(v -> {
+            String cur = urlInput.getText().toString().trim();
+            android.content.SharedPreferences sp = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (cur.contains("127.0.0.1") || cur.contains("localhost")) {
+                String rem = sp.getString("remote_base_url", "");
+                if (!rem.isEmpty()) urlInput.setText(rem);
+                else statusView.setText("Enter your Remote VPS/Tailscale HTTPS URL above, then tap Save & Test.");
+            } else {
+                if (!cur.isEmpty()) sp.edit().putString("remote_base_url", cur).apply();
+                urlInput.setText(DEFAULT_BASE_URL);
+            }
+        });
+        root.addView(toggleBtn);
 
         Button saveBtn = new Button(this);
         saveBtn.setText("Save & Test Connection");
@@ -231,11 +245,14 @@ public class MainActivity extends Activity {
         if (base.isEmpty()) base = DEFAULT_BASE_URL;
         String tok = tokenInput.getText().toString().trim();
 
-        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        android.content.SharedPreferences.Editor ed = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_BASE_URL, base)
-                .putString(KEY_TOKEN, tok)
-                .apply();
+                .putString(KEY_TOKEN, tok);
+        if (!base.contains("127.0.0.1") && !base.contains("localhost")) {
+            ed.putString("remote_base_url", base);
+        }
+        ed.apply();
 
         getContentResolver().notifyChange(
                 DocumentsContract.buildRootsUri(GhostDocumentsProvider.AUTHORITY), null
@@ -246,22 +263,29 @@ public class MainActivity extends Activity {
         statusView.setText("Testing connection...");
 
         new Thread(() -> {
+            long t0 = System.currentTimeMillis();
             try {
-                URL u = new URL(testUrl + "/api/list?prefix=/&token=" + URLEncoder.encode(testTok, "UTF-8"));
+                URL u = new URL(testUrl + "/api/health");
                 HttpURLConnection conn = (HttpURLConnection) u.openConnection();
-                conn.setConnectTimeout(4000);
-                conn.setReadTimeout(4000);
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(5000);
+                if (!testTok.isEmpty()) {
+                    conn.setRequestProperty("Authorization", "Bearer " + testTok);
+                }
                 int code = conn.getResponseCode();
+                long rtt = System.currentTimeMillis() - t0;
                 if (code == 200) {
                     BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()));
                     StringBuilder sb = new StringBuilder();
                     String line;
                     while ((line = br.readLine()) != null) sb.append(line);
                     br.close();
-                    JSONArray arr = new JSONArray(sb.toString());
-                    runOnUiThread(() -> statusView.setText("Connected! Root items: " + arr.length()));
+                    org.json.JSONObject obj = new org.json.JSONObject(sb.toString());
+                    org.json.JSONObject st = obj.optJSONObject("stats");
+                    int fc = st != null ? st.optInt("file_count", 0) : 0;
+                    runOnUiThread(() -> statusView.setText("Connected (" + rtt + " ms)! Files: " + fc));
                 } else {
-                    runOnUiThread(() -> statusView.setText("HTTP Error " + code + " (check token / server)"));
+                    runOnUiThread(() -> statusView.setText("HTTP Error " + code + " (" + rtt + " ms) — check token/server"));
                 }
                 conn.disconnect();
             } catch (Exception e) {
