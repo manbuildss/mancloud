@@ -6,12 +6,14 @@ import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.Point;
+import android.net.Uri;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.ParcelFileDescriptor;
 import android.os.ProxyFileDescriptorCallback;
 import android.os.storage.StorageManager;
+import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import android.provider.DocumentsProvider;
@@ -33,7 +35,11 @@ import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class GhostDocumentsProvider extends DocumentsProvider {
@@ -48,7 +54,9 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             Root.COLUMN_ICON,
             Root.COLUMN_TITLE,
             Root.COLUMN_SUMMARY,
-            Root.COLUMN_DOCUMENT_ID
+            Root.COLUMN_DOCUMENT_ID,
+            Root.COLUMN_CAPACITY_BYTES,
+            Root.COLUMN_AVAILABLE_BYTES
     };
 
     private static final String[] DEFAULT_DOCUMENT_PROJECTION = new String[]{
@@ -79,6 +87,26 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     private String getToken() {
         SharedPreferences p = getContext().getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE);
         return p.getString(MainActivity.KEY_TOKEN, "");
+    }
+
+    private String parentOf(String docId) {
+        if (docId == null || "/".equals(docId)) return "/";
+        int idx = docId.lastIndexOf('/');
+        return idx <= 0 ? "/" : docId.substring(0, idx);
+    }
+
+    private void notifyPathAndParent(String docId) {
+        Context ctx = getContext();
+        if (ctx == null) return;
+        ctx.getContentResolver().notifyChange(
+                DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentOf(docId)), null
+        );
+        ctx.getContentResolver().notifyChange(
+                DocumentsContract.buildDocumentUri(AUTHORITY, docId), null
+        );
+        ctx.getContentResolver().notifyChange(
+                DocumentsContract.buildRootsUri(AUTHORITY), null
+        );
     }
 
     private String encodePathSegments(String remotePath) throws IOException {
@@ -113,6 +141,34 @@ public class GhostDocumentsProvider extends DocumentsProvider {
         }
     }
 
+    private byte[] httpPostJson(String endpoint, JSONObject body) throws IOException {
+        String fullUrl = getBaseUrl() + endpoint + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(15000);
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        conn.setFixedLengthStreamingMode(payload.length);
+        try (OutputStream out = conn.getOutputStream()) {
+            out.write(payload);
+        }
+        try {
+            int code = conn.getResponseCode();
+            if (code == 404) throw new FileNotFoundException("Not found");
+            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+            return bos.toByteArray();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private String guessMime(String remotePath, boolean isFolder) {
         if (isFolder) return Document.MIME_TYPE_DIR;
         String clean = remotePath.endsWith(".enc")
@@ -130,9 +186,13 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     private long parseLastModified(String iso) {
         if (iso == null || iso.isEmpty()) return 0L;
         try {
-            return Instant.parse(iso).toEpochMilli();
+            return OffsetDateTime.parse(iso).toInstant().toEpochMilli();
         } catch (Exception e) {
-            return 0L;
+            try {
+                return Instant.parse(iso).toEpochMilli();
+            } catch (Exception ignored) {
+                return 0L;
+            }
         }
     }
 
@@ -146,9 +206,19 @@ public class GhostDocumentsProvider extends DocumentsProvider {
 
         int flags = 0;
         if (isFolder) {
-            flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
+            flags |= Document.FLAG_DIR_SUPPORTS_CREATE | Document.FLAG_DIR_PREFERS_LAST_MODIFIED;
+            if (!"/".equals(rp)) {
+                flags |= Document.FLAG_SUPPORTS_RENAME
+                        | Document.FLAG_SUPPORTS_MOVE
+                        | Document.FLAG_SUPPORTS_COPY
+                        | Document.FLAG_SUPPORTS_DELETE;
+            }
         } else {
-            flags |= Document.FLAG_SUPPORTS_WRITE | Document.FLAG_SUPPORTS_DELETE;
+            flags |= Document.FLAG_SUPPORTS_WRITE
+                    | Document.FLAG_SUPPORTS_RENAME
+                    | Document.FLAG_SUPPORTS_MOVE
+                    | Document.FLAG_SUPPORTS_COPY
+                    | Document.FLAG_SUPPORTS_DELETE;
             if (!thumbPath.isEmpty()) {
                 flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
             }
@@ -166,15 +236,34 @@ public class GhostDocumentsProvider extends DocumentsProvider {
     @Override
     public Cursor queryRoots(String[] projection) {
         MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_ROOT_PROJECTION);
+        long capBytes = 1099511627776L; // 1 TB virtual default
+        long availBytes = capBytes;
+        String summary = "Telegram Encrypted Cloud";
+        try {
+            String statsUrl = getBaseUrl() + "/api/stats?token=" + URLEncoder.encode(getToken(), "UTF-8");
+            JSONObject st = new JSONObject(new String(httpGetBytes(statsUrl), StandardCharsets.UTF_8));
+            capBytes = st.optLong("capacity_bytes", capBytes);
+            availBytes = st.optLong("available_bytes", capBytes);
+            long usedMb = st.optLong("used_bytes", 0L) / (1024L * 1024L);
+            int count = st.optInt("file_count", 0);
+            summary = usedMb + " MB stored (" + count + " files)";
+        } catch (Exception ignored) {
+        }
+
         MatrixCursor.RowBuilder row = result.newRow();
         row.add(Root.COLUMN_ROOT_ID, ROOT_ID);
         row.add(Root.COLUMN_MIME_TYPES, "*/*");
         row.add(Root.COLUMN_FLAGS,
-                Root.FLAG_SUPPORTS_CREATE | Root.FLAG_SUPPORTS_SEARCH | Root.FLAG_SUPPORTS_IS_CHILD);
+                Root.FLAG_SUPPORTS_CREATE
+                        | Root.FLAG_SUPPORTS_SEARCH
+                        | Root.FLAG_SUPPORTS_RECENTS
+                        | Root.FLAG_SUPPORTS_IS_CHILD);
         row.add(Root.COLUMN_ICON, android.R.drawable.ic_menu_upload);
         row.add(Root.COLUMN_TITLE, "GHOST Drive");
-        row.add(Root.COLUMN_SUMMARY, "Telegram Encrypted Cloud");
+        row.add(Root.COLUMN_SUMMARY, summary);
         row.add(Root.COLUMN_DOCUMENT_ID, "/");
+        row.add(Root.COLUMN_CAPACITY_BYTES, capBytes);
+        row.add(Root.COLUMN_AVAILABLE_BYTES, availBytes);
         return result;
     }
 
@@ -188,6 +277,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 rootObj.put("kind", "folder");
             } catch (Exception ignored) {}
             addRow(result, rootObj);
+            result.setNotificationUri(getContext().getContentResolver(), DocumentsContract.buildDocumentUri(AUTHORITY, "/"));
             return result;
         }
         if (pendingDocs.containsKey(documentId)) {
@@ -205,7 +295,8 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                     + URLEncoder.encode(documentId, "UTF-8")
                     + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
             byte[] raw = httpGetBytes(url);
-            addRow(result, new JSONObject(new String(raw, "UTF-8")));
+            addRow(result, new JSONObject(new String(raw, StandardCharsets.UTF_8)));
+            result.setNotificationUri(getContext().getContentResolver(), DocumentsContract.buildDocumentUri(AUTHORITY, documentId));
             return result;
         } catch (FileNotFoundException e) {
             throw e;
@@ -223,10 +314,12 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                     + URLEncoder.encode(parentDocumentId, "UTF-8")
                     + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
             byte[] raw = httpGetBytes(url);
-            JSONArray arr = new JSONArray(new String(raw, "UTF-8"));
+            JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
             for (int i = 0; i < arr.length(); i++) {
                 addRow(result, arr.getJSONObject(i));
             }
+            Uri notifyUri = DocumentsContract.buildChildDocumentsUri(AUTHORITY, parentDocumentId);
+            result.setNotificationUri(getContext().getContentResolver(), notifyUri);
             return result;
         } catch (Exception e) {
             throw new FileNotFoundException("Failed to list " + parentDocumentId + ": " + e.getMessage());
@@ -242,7 +335,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                     + URLEncoder.encode(query, "UTF-8")
                     + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
             byte[] raw = httpGetBytes(url);
-            JSONArray arr = new JSONArray(new String(raw, "UTF-8"));
+            JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
             for (int i = 0; i < arr.length(); i++) {
                 addRow(result, arr.getJSONObject(i));
             }
@@ -250,6 +343,45 @@ public class GhostDocumentsProvider extends DocumentsProvider {
         } catch (Exception e) {
             throw new FileNotFoundException("Search failed: " + e.getMessage());
         }
+    }
+
+    @Override
+    public Cursor queryRecentDocuments(String rootId, String[] projection) throws FileNotFoundException {
+        MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
+        try {
+            String url = getBaseUrl() + "/api/recent?limit=50&token=" + URLEncoder.encode(getToken(), "UTF-8");
+            byte[] raw = httpGetBytes(url);
+            JSONArray arr = new JSONArray(new String(raw, StandardCharsets.UTF_8));
+            for (int i = 0; i < arr.length(); i++) {
+                addRow(result, arr.getJSONObject(i));
+            }
+            return result;
+        } catch (Exception e) {
+            throw new FileNotFoundException("Recent query failed: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public DocumentsContract.Path findDocumentPath(String parentDocumentId, String childDocumentId)
+            throws FileNotFoundException {
+        if (childDocumentId == null || !childDocumentId.startsWith("/")) {
+            throw new FileNotFoundException("Invalid documentId: " + childDocumentId);
+        }
+        String startParent = parentDocumentId == null ? "/" : parentDocumentId;
+        List<String> path = new ArrayList<>();
+        path.add(startParent);
+        if (!"/".equals(childDocumentId)) {
+            String[] parts = childDocumentId.substring(1).split("/");
+            StringBuilder cur = new StringBuilder();
+            for (String p : parts) {
+                cur.append('/').append(p);
+                String segPath = cur.toString();
+                if (startParent.equals("/") || (segPath.startsWith(startParent + "/"))) {
+                    path.add(segPath);
+                }
+            }
+        }
+        return new DocumentsContract.Path(parentDocumentId == null ? ROOT_ID : null, path);
     }
 
     @Override
@@ -294,7 +426,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             String statUrl = getBaseUrl() + "/api/stat?path="
                     + URLEncoder.encode(documentId, "UTF-8")
                     + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
-            JSONObject meta = new JSONObject(new String(httpGetBytes(statUrl), "UTF-8"));
+            JSONObject meta = new JSONObject(new String(httpGetBytes(statUrl), StandardCharsets.UTF_8));
             final long totalSize = meta.getLong("size");
             final String streamUrl = getBaseUrl() + "/stream" + encodePathSegments(documentId)
                     + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
@@ -446,6 +578,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                             } finally {
                                 pendingDocs.remove(documentId);
                                 finalTmp.delete();
+                                notifyPathAndParent(documentId);
                             }
                         }
                     },
@@ -479,18 +612,76 @@ public class GhostDocumentsProvider extends DocumentsProvider {
                 if (code < 200 || code >= 300) {
                     throw new IOException("MKCOL HTTP " + code);
                 }
+                notifyPathAndParent(childPath);
             } catch (Exception e) {
                 throw new FileNotFoundException("Failed to create folder: " + e.getMessage());
             }
         } else {
             pendingDocs.put(childPath, System.currentTimeMillis());
+            notifyPathAndParent(childPath);
         }
         return childPath;
     }
 
     @Override
+    public String renameDocument(String documentId, String displayName) throws FileNotFoundException {
+        try {
+            JSONObject req = new JSONObject();
+            req.put("path", documentId);
+            req.put("new_name", displayName);
+            JSONObject res = new JSONObject(new String(httpPostJson("/api/rename", req), StandardCharsets.UTF_8));
+            String newId = res.getString("remote_path");
+            notifyPathAndParent(documentId);
+            notifyPathAndParent(newId);
+            return newId;
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("Rename failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public String moveDocument(String sourceDocumentId, String sourceParentDocumentId, String targetParentDocumentId)
+            throws FileNotFoundException {
+        try {
+            JSONObject req = new JSONObject();
+            req.put("path", sourceDocumentId);
+            req.put("target_parent", targetParentDocumentId);
+            JSONObject res = new JSONObject(new String(httpPostJson("/api/move", req), StandardCharsets.UTF_8));
+            String newId = res.getString("remote_path");
+            notifyPathAndParent(sourceDocumentId);
+            notifyPathAndParent(newId);
+            return newId;
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("Move failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public String copyDocument(String sourceDocumentId, String targetParentDocumentId)
+            throws FileNotFoundException {
+        try {
+            JSONObject req = new JSONObject();
+            req.put("path", sourceDocumentId);
+            req.put("target_parent", targetParentDocumentId);
+            JSONObject res = new JSONObject(new String(httpPostJson("/api/copy", req), StandardCharsets.UTF_8));
+            String newId = res.getString("remote_path");
+            notifyPathAndParent(newId);
+            return newId;
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("Copy failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public void deleteDocument(String documentId) throws FileNotFoundException {
         if (pendingDocs.remove(documentId) != null) {
+            notifyPathAndParent(documentId);
             return;
         }
         try {
@@ -505,6 +696,7 @@ public class GhostDocumentsProvider extends DocumentsProvider {
             if (code < 200 || code >= 300) {
                 throw new IOException("DELETE HTTP " + code);
             }
+            notifyPathAndParent(documentId);
         } catch (Exception e) {
             throw new FileNotFoundException("Failed to delete " + documentId + ": " + e.getMessage());
         }

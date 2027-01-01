@@ -790,5 +790,117 @@ class TestWebDAVAndIndexAPI(BaseTGFSTestCase):
         asyncio.run(run())
 
 
+class TestTreeOpsRefcountAndAPI(BaseTGFSTestCase):
+    """Tests for instant rename/move/copy, refcounted recursive tg_rm, recent, stats, and HTTP/WebDAV MOVE/COPY."""
+
+    def test_rename_move_copy_refcounted_rm_and_http_apis(self) -> None:
+        import urllib.request
+        import tgfs_stream
+
+        tgfs.db_mkdir("/src")
+        tgfs.db_mkdir("/dest")
+        with tgfs.init_db() as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', 555, '[555]', 4096, 'h1', 0, '2026-01-02T00:00:00Z')",
+                ("/src/notes.pdf",),
+            )
+            conn.commit()
+
+        # Instant copy shares msg_id 555
+        copied = tgfs.db_copy("/src/notes.pdf", "/dest")
+        self.assertEqual(copied["remote_path"], "/dest/notes.pdf")
+        self.assertEqual(copied["msg_id"], 555)
+
+        # Rename inside /dest
+        renamed = tgfs.db_rename("/dest/notes.pdf", "jee_notes.pdf")
+        self.assertEqual(renamed["remote_path"], "/dest/jee_notes.pdf")
+
+        # Stats & recent
+        st = tgfs.db_stats()
+        self.assertEqual(st["file_count"], 2)
+        self.assertEqual(st["used_bytes"], 8192)
+        rec = tgfs.db_recent(10)
+        self.assertEqual(len(rec), 2)
+
+        # Refcounted tg_rm: deleting /src folder must NOT delete msg 555 because /dest/jee_notes.pdf still uses it
+        fake = FakeTelegramClient()
+        res_rm_src = asyncio.run(tgfs.tg_rm("/src", client=fake, entity=123, cfg={}))
+        self.assertEqual(res_rm_src["msg_ids"], [])
+
+        # Deleting /dest folder now drops refcount to 0 -> deletes msg 555
+        res_rm_dest = asyncio.run(tgfs.tg_rm("/dest", client=fake, entity=123, cfg={}))
+        self.assertEqual(res_rm_dest["msg_ids"], [555])
+
+        # HTTP /api/rename, /api/move, /api/copy, /api/recent, /api/stats + WebDAV MOVE/COPY
+        with tgfs.init_db() as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, size, sha256, encrypted, created_at) VALUES (?, 'file', 777, '[777]', 1024, 'h2', 0, '2026-01-03T00:00:00Z')",
+                ("/a.txt",),
+            )
+            conn.commit()
+        tgfs.db_mkdir("/box")
+
+        async def run_http():
+            async def dummy_fetch(fk, idx):
+                return b""
+
+            cache = tgfs_stream.BoundedLRUBlockCache(dummy_fetch, prefetch_ahead=0)
+            srv = tgfs_stream.StreamingHTTPServer(
+                cache,
+                tgfs.db_stat,
+                port=0,
+                ls_resolver=tgfs.db_ls,
+                search_resolver=tgfs.db_search,
+                mkdir_handler=tgfs.db_mkdir,
+                rename_handler=tgfs.db_rename,
+                move_handler=tgfs.db_move,
+                copy_handler=tgfs.db_copy,
+                recent_resolver=tgfs.db_recent,
+                stats_resolver=tgfs.db_stats,
+            )
+            await srv.start()
+            try:
+                base = f"http://{srv.host}:{srv.port}"
+
+                def _checks():
+                    with urllib.request.urlopen(f"{base}/api/stats?token={srv.token}") as r:
+                        self.assertEqual(json.loads(r.read())["used_bytes"], 1024)
+                    with urllib.request.urlopen(f"{base}/api/recent?limit=5&token={srv.token}") as r:
+                        self.assertEqual(json.loads(r.read())[0]["remote_path"], "/a.txt")
+
+                    req_mv = urllib.request.Request(
+                        f"{base}/api/move?token={srv.token}",
+                        data=json.dumps({"path": "/a.txt", "target_parent": "/box"}).encode(),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req_mv) as r:
+                        self.assertEqual(json.loads(r.read())["remote_path"], "/box/a.txt")
+
+                    req_rn = urllib.request.Request(
+                        f"{base}/api/rename?token={srv.token}",
+                        data=json.dumps({"path": "/box/a.txt", "new_name": "b.txt"}).encode(),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req_rn) as r:
+                        self.assertEqual(json.loads(r.read())["remote_path"], "/box/b.txt")
+
+                    req_dav_cp = urllib.request.Request(
+                        f"{base}/dav/box/b.txt?token={srv.token}",
+                        method="COPY",
+                        headers={"Destination": f"{base}/dav/c.txt"},
+                    )
+                    with urllib.request.urlopen(req_dav_cp) as r:
+                        self.assertEqual(r.status, 201)
+                    self.assertEqual(tgfs.db_stat("/c.txt")["msg_id"], 777)
+
+                await asyncio.to_thread(_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(run_http())
+
+
 if __name__ == "__main__":
     unittest.main()

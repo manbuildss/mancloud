@@ -4,9 +4,11 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.Gravity;
 import android.widget.Button;
@@ -17,10 +19,16 @@ import android.widget.TextView;
 import org.json.JSONArray;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.util.ArrayList;
 
 public class MainActivity extends Activity {
     public static final String PREFS_NAME = "ghost_drive_prefs";
@@ -42,18 +50,26 @@ public class MainActivity extends Activity {
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = 48;
-        root.setPadding(pad, pad, pad, pad);
+        root.setPadding(48, 48, 48, 48);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            v.setPadding(
+                    48 + insets.getSystemWindowInsetLeft(),
+                    48 + insets.getSystemWindowInsetTop(),
+                    48 + insets.getSystemWindowInsetRight(),
+                    48 + insets.getSystemWindowInsetBottom()
+            );
+            return insets;
+        });
 
         TextView title = new TextView(this);
         title.setText("GHOST Drive (Telegram SAF)");
         title.setTextSize(20f);
-        title.setPadding(0, 0, 0, 24);
+        title.setPadding(0, 0, 0, 20);
         root.addView(title);
 
         TextView help = new TextView(this);
-        help.setText("Start `teledrive-mcp serve` in terminal, paste the token below, and tap Save & Test. GHOST Drive will appear inside Android Files / Pickers.");
-        help.setPadding(0, 0, 0, 24);
+        help.setText("Start `teledrive-mcp serve`, paste the token below, and tap Save & Test. Supports Files app, Rename/Move/Copy, Recent, and Share-to-GHOST-Drive.");
+        help.setPadding(0, 0, 0, 20);
         root.addView(help);
 
         TextView urlLabel = new TextView(this);
@@ -93,6 +109,107 @@ public class MainActivity extends Activity {
         root.addView(statusView);
 
         setContentView(root);
+        handleShareIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleShareIntent(intent);
+    }
+
+    private String resolveDisplayName(Uri uri) {
+        String name = null;
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                name = c.getString(0);
+            }
+        } catch (Exception ignored) {}
+        if (name == null || name.trim().isEmpty()) {
+            String seg = uri.getLastPathSegment();
+            name = (seg != null && !seg.trim().isEmpty()) ? seg : ("shared_" + System.currentTimeMillis());
+        }
+        return name.replace("/", "_").replace("\\", "_");
+    }
+
+    private void handleShareIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        ArrayList<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_SEND.equals(action)) {
+            Uri u = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (u != null) uris.add(u);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) uris.addAll(list);
+        }
+        if (uris.isEmpty()) return;
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        final String base = prefs.getString(KEY_BASE_URL, DEFAULT_BASE_URL).replaceAll("/+$", "");
+        final String tok = prefs.getString(KEY_TOKEN, "");
+        if (tok.isEmpty()) {
+            statusView.setText("Share failed: set Serve Token first!");
+            return;
+        }
+
+        statusView.setText("Uploading " + uris.size() + " shared file(s) to /vault...");
+        new Thread(() -> {
+            int okCount = 0;
+            String lastErr = "";
+            for (Uri u : uris) {
+                File tmp = null;
+                try {
+                    String fname = resolveDisplayName(u);
+                    tmp = File.createTempFile("tgshare_", ".bin", getCacheDir());
+                    try (InputStream in = getContentResolver().openInputStream(u);
+                         FileOutputStream fos = new FileOutputStream(tmp)) {
+                        if (in == null) throw new IllegalStateException("Cannot open URI");
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) != -1) fos.write(buf, 0, n);
+                    }
+                    long len = tmp.length();
+                    String encName = URLEncoder.encode(fname, "UTF-8").replace("+", "%20");
+                    URL putUrl = new URL(base + "/dav/vault/" + encName + "?token=" + URLEncoder.encode(tok, "UTF-8"));
+                    HttpURLConnection conn = (HttpURLConnection) putUrl.openConnection();
+                    conn.setConnectTimeout(10000);
+                    conn.setReadTimeout(300000);
+                    conn.setRequestMethod("PUT");
+                    conn.setDoOutput(true);
+                    conn.setFixedLengthStreamingMode(len);
+                    try (OutputStream out = conn.getOutputStream();
+                         FileInputStream fis = new FileInputStream(tmp)) {
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = fis.read(buf)) != -1) out.write(buf, 0, n);
+                    }
+                    int code = conn.getResponseCode();
+                    conn.disconnect();
+                    if (code >= 200 && code < 300) {
+                        okCount++;
+                    } else {
+                        lastErr = "HTTP " + code;
+                    }
+                } catch (Exception e) {
+                    lastErr = e.getMessage();
+                } finally {
+                    if (tmp != null) tmp.delete();
+                }
+            }
+            getContentResolver().notifyChange(
+                    DocumentsContract.buildChildDocumentsUri(GhostDocumentsProvider.AUTHORITY, "/vault"), null
+            );
+            final int done = okCount;
+            final String err = lastErr;
+            runOnUiThread(() -> {
+                if (done == uris.size()) {
+                    statusView.setText("Uploaded " + done + " file(s) to GHOST Drive /vault!");
+                } else {
+                    statusView.setText("Uploaded " + done + "/" + uris.size() + " (last error: " + err + ")");
+                }
+            });
+        }).start();
     }
 
     private void saveAndTest() {
@@ -148,16 +265,20 @@ public class MainActivity extends Activity {
             intent.setDataAndType(rootUri, DocumentsContract.Root.MIME_TYPE_ITEM);
             startActivity(intent);
         } catch (Exception e) {
-            Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            fallback.addCategory(Intent.CATEGORY_OPENABLE);
-            fallback.setType("*/*");
-            fallback.putExtra(
-                    DocumentsContract.EXTRA_INITIAL_URI,
-                    DocumentsContract.buildRootUri(
-                            GhostDocumentsProvider.AUTHORITY, GhostDocumentsProvider.ROOT_ID
-                    )
-            );
-            startActivity(fallback);
+            try {
+                Intent fallback = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType("*/*");
+                fallback.putExtra(
+                        DocumentsContract.EXTRA_INITIAL_URI,
+                        DocumentsContract.buildRootUri(
+                                GhostDocumentsProvider.AUTHORITY, GhostDocumentsProvider.ROOT_ID
+                        )
+                );
+                startActivity(fallback);
+            } catch (Exception ex) {
+                statusView.setText("No system Files app found: " + ex.getMessage());
+            }
         }
     }
 }

@@ -489,6 +489,205 @@ def db_mkdir(remote_path: str) -> dict:
     return {"created": norm}
 
 
+def _validate_node_name(name: str) -> str:
+    clean = name.strip()
+    if not clean or "/" in clean or "\\" in clean or "\x00" in clean or clean in (".", ".."):
+        raise ValueError(f"Invalid name: {name!r}")
+    return clean
+
+
+def _relocate_tree(old_path: str, new_path: str) -> dict:
+    norm_old = "/" + old_path.strip("/")
+    norm_new = "/" + new_path.strip("/")
+    if norm_old == "/":
+        raise ValueError("Cannot rename or move root '/'")
+    if norm_new == norm_old:
+        try:
+            return db_stat(norm_old)
+        except FileNotFoundError:
+            if db_ls(norm_old):
+                return {"remote_path": norm_old, "kind": "folder", "size": 0}
+            raise
+    if norm_new.startswith(norm_old + "/"):
+        raise ValueError(f"Cannot move/rename {norm_old} into itself ({norm_new})")
+
+    now = datetime.now(timezone.utc).isoformat()
+    esc_old = _escape_like(norm_old) + "/%"
+    esc_new = _escape_like(norm_new) + "/%"
+    relocated_paths: list[str] = [norm_old, norm_new]
+    with closing(init_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        target_row = conn.execute("SELECT 1 FROM files WHERE remote_path = ?", (norm_old,)).fetchone()
+        descendants = conn.execute(
+            "SELECT remote_path FROM files WHERE remote_path LIKE ? ESCAPE '\\'", (esc_old,)
+        ).fetchall()
+        if not target_row and not descendants:
+            raise FileNotFoundError(f"Not found in index: {norm_old}")
+
+        collision = conn.execute(
+            "SELECT 1 FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\'",
+            (norm_new, esc_new),
+        ).fetchone()
+        if collision:
+            raise FileExistsError(f"Destination already exists: {norm_new}")
+
+        if target_row:
+            conn.execute(
+                "UPDATE files SET remote_path = ?, created_at = ? WHERE remote_path = ?",
+                (norm_new, now, norm_old),
+            )
+        for drow in descendants:
+            dpath = drow["remote_path"]
+            updated = norm_new + dpath[len(norm_old):]
+            relocated_paths.extend((dpath, updated))
+            conn.execute(
+                "UPDATE files SET remote_path = ? WHERE remote_path = ?",
+                (updated, dpath),
+            )
+        conn.commit()
+    for p in relocated_paths:
+        _invalidate_stream_cache(p)
+    try:
+        return db_stat(norm_new)
+    except FileNotFoundError:
+        return {"remote_path": norm_new, "kind": "folder", "size": 0, "created_at": now}
+
+
+def _ensure_target_parent(target_parent: str) -> str:
+    tdir = "/" + target_parent.strip("/")
+    if tdir != "/":
+        try:
+            tmeta = db_stat(tdir)
+            if tmeta.get("kind") != "folder":
+                raise ValueError(f"Target parent is not a folder: {tdir}")
+        except FileNotFoundError:
+            if not db_ls(tdir):
+                raise FileNotFoundError(f"Target parent not found: {tdir}")
+    return tdir
+
+
+def db_rename(remote_path: str, new_name: str) -> dict:
+    norm = "/" + remote_path.strip("/")
+    if norm == "/":
+        raise ValueError("Cannot rename root '/'")
+    clean = _validate_node_name(new_name)
+    parent = norm.rsplit("/", 1)[0] or "/"
+    new_path = f"/{clean}" if parent == "/" else f"{parent}/{clean}"
+    return _relocate_tree(norm, new_path)
+
+
+def db_move(remote_path: str, target_parent: str, new_name: str | None = None) -> dict:
+    norm = "/" + remote_path.strip("/")
+    if norm == "/":
+        raise ValueError("Cannot move root '/'")
+    tdir = _ensure_target_parent(target_parent)
+    clean = _validate_node_name(new_name) if new_name else norm.rsplit("/", 1)[-1]
+    new_path = f"/{clean}" if tdir == "/" else f"{tdir}/{clean}"
+    return _relocate_tree(norm, new_path)
+
+
+def db_copy(remote_path: str, target_parent: str, new_name: str | None = None) -> dict:
+    norm = "/" + remote_path.strip("/")
+    if norm == "/":
+        raise ValueError("Cannot copy root '/'")
+    tdir = _ensure_target_parent(target_parent)
+    if tdir == norm or tdir.startswith(norm + "/"):
+        raise ValueError(f"Cannot copy {norm} into itself ({tdir})")
+    clean = _validate_node_name(new_name) if new_name else norm.rsplit("/", 1)[-1]
+    new_path = f"/{clean}" if tdir == "/" else f"{tdir}/{clean}"
+    now = datetime.now(timezone.utc).isoformat()
+    esc_old = _escape_like(norm) + "/%"
+    esc_new = _escape_like(new_path) + "/%"
+
+    with closing(init_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        src_row = conn.execute("SELECT * FROM files WHERE remote_path = ?", (norm,)).fetchone()
+        descendants = conn.execute(
+            "SELECT * FROM files WHERE remote_path LIKE ? ESCAPE '\\'", (esc_old,)
+        ).fetchall()
+        if not src_row and not descendants:
+            raise FileNotFoundError(f"Not found in index: {norm}")
+        if conn.execute(
+            "SELECT 1 FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\'",
+            (new_path, esc_new),
+        ).fetchone():
+            raise FileExistsError(f"Destination already exists: {new_path}")
+
+        to_copy = ([dict(src_row)] if src_row else []) + [dict(d) for d in descendants]
+        for item in to_copy:
+            orig_rp = item["remote_path"]
+            dest_rp = new_path if orig_rp == norm else (new_path + orig_rp[len(norm):])
+            conn.execute(
+                """
+                INSERT INTO files
+                (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, tags, topic_id, archive_entries, media_meta, thumb_path, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dest_rp,
+                    item["kind"],
+                    item["msg_id"],
+                    item["msg_ids"],
+                    item["part_sizes"],
+                    item["size"],
+                    item["sha256"],
+                    item["encrypted"],
+                    item["tags"],
+                    item["topic_id"],
+                    item["archive_entries"],
+                    item["media_meta"],
+                    item["thumb_path"],
+                    now,
+                ),
+            )
+        conn.commit()
+    try:
+        return db_stat(new_path)
+    except FileNotFoundError:
+        return {"remote_path": new_path, "kind": "folder", "size": 0, "created_at": now}
+
+
+def db_recent(limit: int = 50) -> list[dict]:
+    lim = max(1, min(int(limit), 200))
+    with closing(init_db()) as conn:
+        rows = conn.execute(
+            "SELECT * FROM files WHERE kind = 'file' ORDER BY created_at DESC LIMIT ?", (lim,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def db_stats() -> dict:
+    cap = int(os.environ.get("TGFS_CAPACITY_BYTES", str(1024 * 1024 * 1024 * 1024)))
+    with closing(init_db()) as conn:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(size), 0) AS used_bytes, COUNT(*) AS file_count FROM files WHERE kind = 'file'"
+        ).fetchone()
+    used = int(row["used_bytes"] or 0)
+    return {
+        "used_bytes": used,
+        "capacity_bytes": cap,
+        "available_bytes": max(0, cap - used),
+        "file_count": int(row["file_count"] or 0),
+    }
+
+
+def _collect_unreferenced_blobs(conn: sqlite3.Connection, deleting_paths: list[str], candidate_mids: list[int], candidate_thumbs: list[str]) -> tuple[list[int], list[str]]:
+    if not candidate_mids and not candidate_thumbs:
+        return [], []
+    del_set = set(deleting_paths)
+    still_mids: set[int] = set()
+    still_thumbs: set[str] = set()
+    for r in conn.execute("SELECT remote_path, msg_id, msg_ids, thumb_path FROM files").fetchall():
+        if r["remote_path"] in del_set:
+            continue
+        still_mids.update(_parse_msg_ids(dict(r)))
+        if r["thumb_path"]:
+            still_thumbs.add(r["thumb_path"])
+    unref_mids = [m for m in dict.fromkeys(candidate_mids) if m not in still_mids]
+    unref_thumbs = [t for t in dict.fromkeys(candidate_thumbs) if t and t not in still_thumbs]
+    return unref_mids, unref_thumbs
+
+
 PARALLEL_UPLOAD_THRESHOLD = 10 * 1024 * 1024  # 10 MiB
 UPLOAD_PART_SIZE = 512 * 1024  # 512 KiB (MTProto SaveBigFilePartRequest max)
 
@@ -837,7 +1036,7 @@ def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, di
     thumb_path_str = ""
     if raw_thumb:
         digest = hashlib.sha256(remote_path.encode()).hexdigest()[:16]
-        tpath = _thumb_dir() / f"{digest}.webp.enc"
+        tpath = _thumb_dir() / f"{digest}_{secrets.token_hex(4)}.webp.enc"
         _encrypt_thumb_bytes(raw_thumb, tpath)
         thumb_path_str = str(tpath)
         meta["thumb_bytes"] = len(raw_thumb)
@@ -905,13 +1104,15 @@ async def tg_write(
                 ),
             )
             conn.commit()
-        if old_msg_ids:
+            unref_mids, unref_thumbs = _collect_unreferenced_blobs(conn, [norm] if not old_msg_ids else [], old_msg_ids, [old_thumb] if old_thumb else [])
+        if unref_mids:
             try:
-                await with_flood_retry(client.delete_messages, entity, old_msg_ids)
+                await with_flood_retry(client.delete_messages, entity, unref_mids)
             except Exception:
                 pass
-        if old_thumb and old_thumb != thumb_path_str:
-            Path(old_thumb).unlink(missing_ok=True)
+        for t in unref_thumbs:
+            if t != thumb_path_str:
+                Path(t).unlink(missing_ok=True)
         _invalidate_stream_cache(norm)
         return {
             "remote_path": norm,
@@ -956,26 +1157,46 @@ async def tg_rm(
     cfg: dict | None = None,
 ) -> dict:
     norm = "/" + remote_path.strip("/")
-    meta = db_stat(norm)
-    msg_ids = _parse_msg_ids(meta)
+    if norm == "/":
+        raise ValueError("Cannot delete root '/'")
+    esc_prefix = _escape_like(norm) + "/%"
+    with closing(init_db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\'",
+            (norm, esc_prefix),
+        ).fetchall()
+        if not rows:
+            raise FileNotFoundError(f"Not found in index: {norm}")
+        deleting_paths = [r["remote_path"] for r in rows]
+        cand_mids: list[int] = []
+        cand_thumbs: list[str] = []
+        for r in rows:
+            cand_mids.extend(_parse_msg_ids(dict(r)))
+            if r["thumb_path"]:
+                cand_thumbs.append(r["thumb_path"])
+        unref_mids, unref_thumbs = _collect_unreferenced_blobs(conn, deleting_paths, cand_mids, cand_thumbs)
+        conn.execute(
+            "DELETE FROM files WHERE remote_path = ? OR remote_path LIKE ? ESCAPE '\\'",
+            (norm, esc_prefix),
+        )
+        conn.commit()
+
     owns_client = client is None
     if owns_client:
         client, cfg = await get_client()
     elif cfg is None:
         cfg = load_config()
     try:
-        if msg_ids:
+        if unref_mids:
             if entity is None:
                 entity = await resolve_channel(client, cfg)
-            await with_flood_retry(client.delete_messages, entity, msg_ids)
-        tpath = meta.get("thumb_path") or ""
-        if tpath:
+            await with_flood_retry(client.delete_messages, entity, unref_mids)
+        for tpath in unref_thumbs:
             Path(tpath).unlink(missing_ok=True)
-        with closing(init_db()) as conn:
-            conn.execute("DELETE FROM files WHERE remote_path = ?", (meta["remote_path"],))
-            conn.commit()
-        _invalidate_stream_cache(meta["remote_path"])
-        return {"deleted": meta["remote_path"], "msg_id": meta["msg_id"], "msg_ids": msg_ids}
+        for dp in deleting_paths:
+            _invalidate_stream_cache(dp)
+        return {"deleted": norm, "deleted_count": len(deleting_paths), "msg_ids": unref_mids}
     finally:
         if owns_client:
             await client.disconnect()
@@ -1334,6 +1555,11 @@ class StreamingRuntime:
                     mkdir_handler=db_mkdir,
                     upload_handler=_dav_upload,
                     delete_handler=_dav_delete,
+                    rename_handler=db_rename,
+                    move_handler=db_move,
+                    copy_handler=db_copy,
+                    recent_resolver=db_recent,
+                    stats_resolver=db_stats,
                 )
                 await self.server.start()
             return self.server

@@ -381,6 +381,11 @@ class StreamingHTTPServer:
         mkdir_handler: Callable[[str], dict] | None = None,
         upload_handler: Callable[[str, Path], Awaitable[dict]] | None = None,
         delete_handler: Callable[[str], Awaitable[dict]] | None = None,
+        rename_handler: Callable[[str, str], dict] | None = None,
+        move_handler: Callable[[str, str, str | None], dict] | None = None,
+        copy_handler: Callable[[str, str, str | None], dict] | None = None,
+        recent_resolver: Callable[[int], list[dict]] | None = None,
+        stats_resolver: Callable[[], dict] | None = None,
     ):
         self.cache = cache
         self.resolver = resolver
@@ -390,6 +395,11 @@ class StreamingHTTPServer:
         self.mkdir_handler = mkdir_handler
         self.upload_handler = upload_handler
         self.delete_handler = delete_handler
+        self.rename_handler = rename_handler
+        self.move_handler = move_handler
+        self.copy_handler = copy_handler
+        self.recent_resolver = recent_resolver
+        self.stats_resolver = stats_resolver
         self.host = host
         self.port = port
         self.token = token or secrets.token_hex(16)
@@ -507,7 +517,7 @@ class StreamingHTTPServer:
                 "HTTP/1.1 200 OK\r\n"
                 "DAV: 1\r\n"
                 "MS-Author-Via: DAV\r\n"
-                "Allow: OPTIONS, GET, HEAD, PROPFIND, MKCOL, PUT, DELETE\r\n"
+                "Allow: OPTIONS, GET, HEAD, PROPFIND, MKCOL, PUT, DELETE, MOVE, COPY\r\n"
                 "Content-Length: 0\r\n"
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
@@ -619,12 +629,65 @@ class StreamingHTTPServer:
             if self.delete_handler is None or norm == "/":
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return True
-            await self.delete_handler(norm)
+            try:
+                await self.delete_handler(norm)
+            except FileNotFoundError as exc:
+                await self._send_error(writer, 404, "Not Found", body_text=str(exc))
+                return True
+            except ValueError as exc:
+                await self._send_error(writer, 400, "Bad Request", body_text=str(exc))
+                return True
             writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             await writer.drain()
             return True
 
+        if method in ("MOVE", "COPY"):
+            handler = self.move_handler if method == "MOVE" else self.copy_handler
+            if handler is None or norm == "/":
+                await self._send_error(writer, 405, "Method Not Allowed")
+                return True
+            dest_hdr = headers.get("destination", "").strip()
+            if not dest_hdr:
+                await self._send_error(writer, 400, "Missing Destination Header")
+                return True
+            dest_parsed = urlparse(dest_hdr)
+            dest_path = dest_parsed.path
+            if dest_path == "/dav" or dest_path == "/dav/":
+                dest_path = "/"
+            elif dest_path.startswith("/dav/"):
+                dest_path = dest_path[4:]
+            else:
+                await self._send_error(writer, 400, "Invalid Destination Path")
+                return True
+            dest_norm = "/" + unquote(dest_path).strip("/")
+            dest_parent = dest_norm.rsplit("/", 1)[0] or "/"
+            dest_name = dest_norm.rsplit("/", 1)[-1]
+            try:
+                handler(norm, dest_parent, dest_name)
+            except FileNotFoundError as exc:
+                await self._send_error(writer, 404, "Not Found", body_text=str(exc))
+                return True
+            except FileExistsError as exc:
+                await self._send_error(writer, 412, "Precondition Failed", body_text=str(exc))
+                return True
+            except ValueError as exc:
+                await self._send_error(writer, 400, "Bad Request", body_text=str(exc))
+                return True
+            writer.write(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return True
+
         return False
+
+    async def _read_json_body(self, reader: asyncio.StreamReader, headers: dict[str, str]) -> dict:
+        clen = int(headers.get("content-length") or 0)
+        if clen <= 0 or clen > 1024 * 1024:
+            raise ValueError("Invalid Content-Length")
+        raw = await asyncio.wait_for(reader.readexactly(clen), timeout=10.0)
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("JSON object expected")
+        return obj
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -640,7 +703,7 @@ class StreamingHTTPServer:
                 await self._send_error(writer, 400, "Bad Request")
                 return
             method, target = req_line[0].upper(), req_line[1]
-            allowed = ("GET", "HEAD", "OPTIONS", "PROPFIND", "MKCOL", "PUT", "DELETE")
+            allowed = ("GET", "HEAD", "POST", "OPTIONS", "PROPFIND", "MKCOL", "PUT", "DELETE", "MOVE", "COPY")
             if method not in allowed:
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return
@@ -679,6 +742,58 @@ class StreamingHTTPServer:
                     return
                 q = (qs.get("q") or [""])[0]
                 await self._send_json(writer, self.search_resolver(q))
+                return
+
+            if parsed.path == "/api/recent" and method == "GET":
+                if self.recent_resolver is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                try:
+                    lim = int((qs.get("limit") or ["50"])[0])
+                except ValueError:
+                    await self._send_error(writer, 400, "Bad Request")
+                    return
+                await self._send_json(writer, self.recent_resolver(lim))
+                return
+
+            if parsed.path == "/api/stats" and method == "GET":
+                if self.stats_resolver is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                await self._send_json(writer, self.stats_resolver())
+                return
+
+            if parsed.path == "/api/rename" and method == "POST":
+                if self.rename_handler is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                try:
+                    body = await self._read_json_body(reader, headers)
+                    res = self.rename_handler(str(body["path"]), str(body["new_name"]))
+                    await self._send_json(writer, res)
+                except FileNotFoundError as exc:
+                    await self._send_error(writer, 404, "Not Found", body_text=str(exc))
+                except FileExistsError as exc:
+                    await self._send_error(writer, 409, "Conflict", body_text=str(exc))
+                except (KeyError, ValueError) as exc:
+                    await self._send_error(writer, 400, "Bad Request", body_text=str(exc))
+                return
+
+            if parsed.path in ("/api/move", "/api/copy") and method == "POST":
+                handler = self.move_handler if parsed.path == "/api/move" else self.copy_handler
+                if handler is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                try:
+                    body = await self._read_json_body(reader, headers)
+                    res = handler(str(body["path"]), str(body["target_parent"]), body.get("new_name"))
+                    await self._send_json(writer, res)
+                except FileNotFoundError as exc:
+                    await self._send_error(writer, 404, "Not Found", body_text=str(exc))
+                except FileExistsError as exc:
+                    await self._send_error(writer, 409, "Conflict", body_text=str(exc))
+                except (KeyError, ValueError) as exc:
+                    await self._send_error(writer, 400, "Bad Request", body_text=str(exc))
                 return
 
             if parsed.path == "/api/stat" and method == "GET":
