@@ -26,6 +26,22 @@ from telethon import TelegramClient
 from telethon.errors import FloodWaitError, SessionPasswordNeededError
 from telethon.tl.types import InputMessagesFilterPinned
 
+try:
+    import cryptg as _cryptg  # noqa: F401
+except ImportError:
+    try:
+        import types as _types
+        import tgcrypto as _tgcrypto
+        import telethon.crypto.aes as _taes
+
+        if _taes.cryptg is None:
+            _taes.cryptg = _types.SimpleNamespace(
+                encrypt_ige=_tgcrypto.ige256_encrypt,
+                decrypt_ige=_tgcrypto.ige256_decrypt,
+            )
+    except ImportError:
+        pass
+
 from tgfs_stream import (
     CHUNK_SIZE,
     FRAME_SIZE,
