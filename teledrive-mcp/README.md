@@ -100,3 +100,11 @@ On first login or channel resolution, `tgfs.py` automatically caches `"channel_i
 - **Keep `.vault_key` Safe:** Losing `.vault_key` makes all encrypted archives in Telegram permanently unrecoverable. Back it up offline separately from Telegram.
 - **Do Not Commit Secrets:** Never commit `tgfs.json`, `.vault_key`, `ghostdrive.session`, or `tgfs.db` to version control.
 - **Integrity Verification:** `tg_hydrate` verifies the decrypted archive's SHA-256 digest against the `sha256` field recorded in the `.tgstub` before extracting.
+
+---
+
+## WebDAV (`/dav/`) & Android SAF Drive (`ghostdrive-saf`)
+
+- **WebDAV Mount (`http://127.0.0.1:8091/dav/`):** `teledrive-mcp serve` exposes RFC 4918 WebDAV (`OPTIONS`, `PROPFIND`, Range `GET`/`HEAD`, `MKCOL`, `PUT`, `DELETE`) with `?token=<serve_token>` or HTTP Basic Auth (password = `<serve_token>` from `$TGFS_DATA_DIR/.serve_token`). Works directly in **MiXplorer**, **Solid Explorer**, **CX File Explorer**, **VLC**, and `rclone`.
+- **Android SAF `DocumentsProvider` APK (`../ghostdrive-saf/`):** Exposes **GHOST Drive** inside Android's system **Files** app and all `ACTION_OPEN_DOCUMENT` pickers (WhatsApp, Chrome, VLC) using `StorageManager.openProxyFileDescriptor` + `/api/list`, `/api/search`, `/api/stat`, `/thumb/`, and `/stream/`.
+

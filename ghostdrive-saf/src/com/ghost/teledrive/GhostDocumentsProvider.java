@@ -1,0 +1,438 @@
+package com.ghost.teledrive;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.AssetFileDescriptor;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.graphics.Point;
+import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.ParcelFileDescriptor;
+import android.os.ProxyFileDescriptorCallback;
+import android.os.storage.StorageManager;
+import android.provider.DocumentsContract.Document;
+import android.provider.DocumentsContract.Root;
+import android.provider.DocumentsProvider;
+import android.system.ErrnoException;
+import android.system.OsConstants;
+import android.webkit.MimeTypeMap;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+
+public class GhostDocumentsProvider extends DocumentsProvider {
+    public static final String AUTHORITY = "com.ghost.teledrive.documents";
+    public static final String ROOT_ID = "ghost_root";
+
+    private static final String[] DEFAULT_ROOT_PROJECTION = new String[]{
+            Root.COLUMN_ROOT_ID,
+            Root.COLUMN_MIME_TYPES,
+            Root.COLUMN_FLAGS,
+            Root.COLUMN_ICON,
+            Root.COLUMN_TITLE,
+            Root.COLUMN_SUMMARY,
+            Root.COLUMN_DOCUMENT_ID
+    };
+
+    private static final String[] DEFAULT_DOCUMENT_PROJECTION = new String[]{
+            Document.COLUMN_DOCUMENT_ID,
+            Document.COLUMN_MIME_TYPE,
+            Document.COLUMN_DISPLAY_NAME,
+            Document.COLUMN_LAST_MODIFIED,
+            Document.COLUMN_FLAGS,
+            Document.COLUMN_SIZE
+    };
+
+    private HandlerThread ioThread;
+    private Handler ioHandler;
+
+    @Override
+    public boolean onCreate() {
+        ioThread = new HandlerThread("GhostProxyIO");
+        ioThread.start();
+        ioHandler = new Handler(ioThread.getLooper());
+        return true;
+    }
+
+    private String getBaseUrl() {
+        SharedPreferences p = getContext().getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE);
+        return p.getString(MainActivity.KEY_BASE_URL, MainActivity.DEFAULT_BASE_URL).replaceAll("/+$", "");
+    }
+
+    private String getToken() {
+        SharedPreferences p = getContext().getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE);
+        return p.getString(MainActivity.KEY_TOKEN, "");
+    }
+
+    private String encodePathSegments(String remotePath) throws IOException {
+        String clean = remotePath.startsWith("/") ? remotePath.substring(1) : remotePath;
+        if (clean.isEmpty()) return "/";
+        String[] parts = clean.split("/");
+        StringBuilder sb = new StringBuilder();
+        for (String part : parts) {
+            sb.append('/').append(URLEncoder.encode(part, "UTF-8").replace("+", "%20"));
+        }
+        return sb.toString();
+    }
+
+    private byte[] httpGetBytes(String fullUrl) throws IOException {
+        HttpURLConnection conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(15000);
+        try {
+            int code = conn.getResponseCode();
+            if (code == 404) throw new FileNotFoundException("Not found: " + fullUrl);
+            if (code < 200 || code >= 300) throw new IOException("HTTP " + code);
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private String guessMime(String remotePath, boolean isFolder) {
+        if (isFolder) return Document.MIME_TYPE_DIR;
+        String clean = remotePath.endsWith(".enc")
+                ? remotePath.substring(0, remotePath.length() - 4)
+                : remotePath;
+        int dot = clean.lastIndexOf('.');
+        if (dot >= 0 && dot < clean.length() - 1) {
+            String ext = clean.substring(dot + 1).toLowerCase();
+            String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (mime != null) return mime;
+        }
+        return "application/octet-stream";
+    }
+
+    private void addRow(MatrixCursor cursor, JSONObject obj) {
+        String rp = obj.optString("remote_path", "/");
+        boolean isFolder = "folder".equals(obj.optString("kind", "file")) || "/".equals(rp);
+        String name = "/".equals(rp) ? "GHOST Drive" : rp.substring(rp.lastIndexOf('/') + 1);
+        long size = obj.optLong("size", 0L);
+        String thumbPath = obj.optString("thumb_path", "");
+
+        int flags = 0;
+        if (isFolder) {
+            flags |= Document.FLAG_DIR_SUPPORTS_CREATE;
+        } else {
+            flags |= Document.FLAG_SUPPORTS_DELETE;
+            if (!thumbPath.isEmpty()) {
+                flags |= Document.FLAG_SUPPORTS_THUMBNAIL;
+            }
+        }
+
+        MatrixCursor.RowBuilder row = cursor.newRow();
+        row.add(Document.COLUMN_DOCUMENT_ID, rp);
+        row.add(Document.COLUMN_MIME_TYPE, guessMime(rp, isFolder));
+        row.add(Document.COLUMN_DISPLAY_NAME, name);
+        row.add(Document.COLUMN_LAST_MODIFIED, System.currentTimeMillis());
+        row.add(Document.COLUMN_FLAGS, flags);
+        row.add(Document.COLUMN_SIZE, isFolder ? null : size);
+    }
+
+    @Override
+    public Cursor queryRoots(String[] projection) {
+        MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_ROOT_PROJECTION);
+        MatrixCursor.RowBuilder row = result.newRow();
+        row.add(Root.COLUMN_ROOT_ID, ROOT_ID);
+        row.add(Root.COLUMN_MIME_TYPES, "*/*");
+        row.add(Root.COLUMN_FLAGS,
+                Root.FLAG_SUPPORTS_CREATE | Root.FLAG_SUPPORTS_SEARCH | Root.FLAG_SUPPORTS_IS_CHILD);
+        row.add(Root.COLUMN_ICON, android.R.drawable.ic_menu_upload);
+        row.add(Root.COLUMN_TITLE, "GHOST Drive");
+        row.add(Root.COLUMN_SUMMARY, "Telegram Encrypted Cloud");
+        row.add(Root.COLUMN_DOCUMENT_ID, "/");
+        return result;
+    }
+
+    @Override
+    public Cursor queryDocument(String documentId, String[] projection) throws FileNotFoundException {
+        MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
+        if ("/".equals(documentId)) {
+            JSONObject rootObj = new JSONObject();
+            try {
+                rootObj.put("remote_path", "/");
+                rootObj.put("kind", "folder");
+            } catch (Exception ignored) {}
+            addRow(result, rootObj);
+            return result;
+        }
+        try {
+            String url = getBaseUrl() + "/api/stat?path="
+                    + URLEncoder.encode(documentId, "UTF-8")
+                    + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
+            byte[] raw = httpGetBytes(url);
+            addRow(result, new JSONObject(new String(raw, "UTF-8")));
+            return result;
+        } catch (FileNotFoundException e) {
+            // Virtual folder synthesized by /api/list
+            JSONObject folderObj = new JSONObject();
+            try {
+                folderObj.put("remote_path", documentId);
+                folderObj.put("kind", "folder");
+            } catch (Exception ignored) {}
+            addRow(result, folderObj);
+            return result;
+        } catch (Exception e) {
+            throw new FileNotFoundException("Failed to stat " + documentId + ": " + e.getMessage());
+        }
+    }
+
+    @Override
+    public Cursor queryChildDocuments(String parentDocumentId, String[] projection, String sortOrder)
+            throws FileNotFoundException {
+        MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
+        try {
+            String url = getBaseUrl() + "/api/list?prefix="
+                    + URLEncoder.encode(parentDocumentId, "UTF-8")
+                    + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
+            byte[] raw = httpGetBytes(url);
+            JSONArray arr = new JSONArray(new String(raw, "UTF-8"));
+            for (int i = 0; i < arr.length(); i++) {
+                addRow(result, arr.getJSONObject(i));
+            }
+            return result;
+        } catch (Exception e) {
+            throw new FileNotFoundException("Failed to list " + parentDocumentId + ": " + e.getMessage());
+        }
+    }
+
+    @Override
+    public Cursor querySearchDocuments(String rootId, String query, String[] projection)
+            throws FileNotFoundException {
+        MatrixCursor result = new MatrixCursor(projection != null ? projection : DEFAULT_DOCUMENT_PROJECTION);
+        try {
+            String url = getBaseUrl() + "/api/search?q="
+                    + URLEncoder.encode(query, "UTF-8")
+                    + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
+            byte[] raw = httpGetBytes(url);
+            JSONArray arr = new JSONArray(new String(raw, "UTF-8"));
+            for (int i = 0; i < arr.length(); i++) {
+                addRow(result, arr.getJSONObject(i));
+            }
+            return result;
+        } catch (Exception e) {
+            throw new FileNotFoundException("Search failed: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public boolean isChildDocument(String parentDocumentId, String documentId) {
+        if ("/".equals(parentDocumentId)) return documentId.startsWith("/");
+        return documentId.startsWith(parentDocumentId + "/");
+    }
+
+    @Override
+    public AssetFileDescriptor openDocumentThumbnail(
+            String documentId, Point sizeHint, CancellationSignal signal) throws FileNotFoundException {
+        try {
+            String url = getBaseUrl() + "/thumb" + encodePathSegments(documentId)
+                    + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+            byte[] thumb = httpGetBytes(url);
+            File tmp = File.createTempFile("tgthumb_", ".webp", getContext().getCacheDir());
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                fos.write(thumb);
+            }
+            ParcelFileDescriptor pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
+            tmp.delete();
+            return new AssetFileDescriptor(pfd, 0, thumb.length);
+        } catch (Exception e) {
+            throw new FileNotFoundException("No thumbnail for " + documentId);
+        }
+    }
+
+    @Override
+    public ParcelFileDescriptor openDocument(
+            String documentId, String mode, CancellationSignal signal) throws FileNotFoundException {
+        if (mode != null && mode.contains("w")) {
+            return openWriteProxy(documentId);
+        }
+        try {
+            String statUrl = getBaseUrl() + "/api/stat?path="
+                    + URLEncoder.encode(documentId, "UTF-8")
+                    + "&token=" + URLEncoder.encode(getToken(), "UTF-8");
+            JSONObject meta = new JSONObject(new String(httpGetBytes(statUrl), "UTF-8"));
+            final long totalSize = meta.getLong("size");
+            final String streamUrl = getBaseUrl() + "/stream" + encodePathSegments(documentId)
+                    + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+
+            StorageManager sm = (StorageManager) getContext().getSystemService(Context.STORAGE_SERVICE);
+            return sm.openProxyFileDescriptor(
+                    ParcelFileDescriptor.MODE_READ_ONLY,
+                    new ProxyFileDescriptorCallback() {
+                        @Override
+                        public long onGetSize() {
+                            return totalSize;
+                        }
+
+                        @Override
+                        public int onRead(long offset, int size, byte[] data) throws ErrnoException {
+                            if (offset >= totalSize) return 0;
+                            long end = Math.min(totalSize - 1, offset + size - 1);
+                            HttpURLConnection conn = null;
+                            try {
+                                conn = (HttpURLConnection) new URL(streamUrl).openConnection();
+                                conn.setConnectTimeout(10000);
+                                conn.setReadTimeout(30000);
+                                conn.setRequestProperty("Range", "bytes=" + offset + "-" + end);
+                                int code = conn.getResponseCode();
+                                if (code != 200 && code != 206) {
+                                    throw new ErrnoException("onRead", OsConstants.EIO);
+                                }
+                                InputStream in = conn.getInputStream();
+                                int totalRead = 0;
+                                int expected = (int) (end - offset + 1);
+                                while (totalRead < expected) {
+                                    int n = in.read(data, totalRead, expected - totalRead);
+                                    if (n < 0) break;
+                                    totalRead += n;
+                                }
+                                return totalRead;
+                            } catch (ErrnoException ee) {
+                                throw ee;
+                            } catch (Exception e) {
+                                throw new ErrnoException("onRead", OsConstants.EIO, e);
+                            } finally {
+                                if (conn != null) conn.disconnect();
+                            }
+                        }
+
+                        @Override
+                        public void onRelease() {
+                        }
+                    },
+                    ioHandler
+            );
+        } catch (Exception e) {
+            throw new FileNotFoundException("Cannot stream " + documentId + ": " + e.getMessage());
+        }
+    }
+
+    private ParcelFileDescriptor openWriteProxy(String documentId) throws FileNotFoundException {
+        try {
+            final File tmp = File.createTempFile("tgupload_", ".bin", getContext().getCacheDir());
+            final String putUrl = getBaseUrl() + "/dav" + encodePathSegments(documentId)
+                    + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+            StorageManager sm = (StorageManager) getContext().getSystemService(Context.STORAGE_SERVICE);
+            return sm.openProxyFileDescriptor(
+                    ParcelFileDescriptor.MODE_WRITE_ONLY,
+                    new ProxyFileDescriptorCallback() {
+                        private FileOutputStream fos = new FileOutputStream(tmp);
+                        private long written = 0;
+
+                        @Override
+                        public long onGetSize() {
+                            return written;
+                        }
+
+                        @Override
+                        public int onWrite(long offset, int size, byte[] data) throws ErrnoException {
+                            try {
+                                fos.write(data, 0, size);
+                                written += size;
+                                return size;
+                            } catch (IOException e) {
+                                throw new ErrnoException("onWrite", OsConstants.EIO, e);
+                            }
+                        }
+
+                        @Override
+                        public void onFsync() throws ErrnoException {
+                            try {
+                                fos.flush();
+                            } catch (IOException e) {
+                                throw new ErrnoException("onFsync", OsConstants.EIO, e);
+                            }
+                        }
+
+                        @Override
+                        public void onRelease() {
+                            try {
+                                fos.close();
+                                long len = tmp.length();
+                                HttpURLConnection conn = (HttpURLConnection) new URL(putUrl).openConnection();
+                                conn.setRequestMethod("PUT");
+                                conn.setDoOutput(true);
+                                conn.setFixedLengthStreamingMode(len);
+                                try (OutputStream out = conn.getOutputStream();
+                                     FileInputStream fis = new FileInputStream(tmp)) {
+                                    byte[] buf = new byte[65536];
+                                    int n;
+                                    while ((n = fis.read(buf)) != -1) out.write(buf, 0, n);
+                                }
+                                conn.getResponseCode();
+                                conn.disconnect();
+                            } catch (Exception ignored) {
+                            } finally {
+                                tmp.delete();
+                            }
+                        }
+                    },
+                    ioHandler
+            );
+        } catch (Exception e) {
+            throw new FileNotFoundException("Cannot open write proxy: " + e.getMessage());
+        }
+    }
+
+    @Override
+    public String createDocument(String parentDocumentId, String mimeType, String displayName)
+            throws FileNotFoundException {
+        String childPath = "/".equals(parentDocumentId)
+                ? "/" + displayName
+                : parentDocumentId + "/" + displayName;
+        if (Document.MIME_TYPE_DIR.equals(mimeType)) {
+            try {
+                String mkUrl = getBaseUrl() + "/dav" + encodePathSegments(childPath)
+                        + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+                HttpURLConnection conn = (HttpURLConnection) new URL(mkUrl).openConnection();
+                conn.setRequestMethod("MKCOL");
+                int code = conn.getResponseCode();
+                conn.disconnect();
+                if (code < 200 || code >= 300) {
+                    throw new IOException("MKCOL HTTP " + code);
+                }
+            } catch (Exception e) {
+                throw new FileNotFoundException("Failed to create folder: " + e.getMessage());
+            }
+        }
+        return childPath;
+    }
+
+    @Override
+    public void deleteDocument(String documentId) throws FileNotFoundException {
+        try {
+            String delUrl = getBaseUrl() + "/dav" + encodePathSegments(documentId)
+                    + "?token=" + URLEncoder.encode(getToken(), "UTF-8");
+            HttpURLConnection conn = (HttpURLConnection) new URL(delUrl).openConnection();
+            conn.setRequestMethod("DELETE");
+            int code = conn.getResponseCode();
+            conn.disconnect();
+            if (code < 200 || code >= 300) {
+                throw new IOException("DELETE HTTP " + code);
+            }
+        } catch (Exception e) {
+            throw new FileNotFoundException("Failed to delete " + documentId + ": " + e.getMessage());
+        }
+    }
+}

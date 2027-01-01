@@ -1245,16 +1245,41 @@ class StreamingRuntime:
                 self.entity = await resolve_channel(self.client, cfg)
             return self.client, self.entity
 
+    @staticmethod
+    def _get_or_create_serve_token() -> str:
+        env_tok = os.environ.get("TGFS_SERVE_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tok_path = DATA_DIR / ".serve_token"
+        if tok_path.is_file():
+            existing = tok_path.read_text().strip()
+            if existing:
+                return existing
+        tok = secrets.token_hex(24)
+        tok_path.write_text(tok + "\n")
+        os.chmod(tok_path, 0o600)
+        return tok
+
     async def ensure_server(self) -> StreamingHTTPServer:
         await self.ensure_connected()
         async with self._lock:
             if self.server is None:
+                async def _dav_upload(remote_path: str, tmp_path: Path) -> dict:
+                    return await tg_write(str(tmp_path), remote_path)
+
                 self.server = StreamingHTTPServer(
                     self.cache,
                     db_stat,
                     host=self.host,
                     port=self.port,
+                    token=self._get_or_create_serve_token(),
                     thumb_resolver=_read_micro_thumb,
+                    ls_resolver=db_ls,
+                    search_resolver=db_search,
+                    mkdir_handler=db_mkdir,
+                    upload_handler=_dav_upload,
+                    delete_handler=tg_rm,
                 )
                 await self.server.start()
             return self.server
@@ -1579,7 +1604,18 @@ async def run_mcp():
 async def cmd_serve(port: int = 8091) -> None:
     rt = get_stream_runtime(port=port)
     srv = await rt.ensure_server()
-    print(json.dumps({"status": "listening", "base_url": f"http://{srv.host}:{srv.port}", "token": srv.token}, indent=2), flush=True)
+    print(
+        json.dumps(
+            {
+                "status": "listening",
+                "base_url": f"http://{srv.host}:{srv.port}",
+                "dav_url": srv.dav_url("/"),
+                "token": srv.token,
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
     try:
         await asyncio.Event().wait()
     finally:

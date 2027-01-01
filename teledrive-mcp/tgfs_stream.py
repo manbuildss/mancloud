@@ -7,15 +7,22 @@ Streaming & Selective Archive Engine for TGFS / teledrive-mcp.
 """
 
 import asyncio
+import base64
 import io
+import json
 import mimetypes
+import os
 import secrets
 import struct
+import tempfile
 import zipfile
 from collections import OrderedDict
+from datetime import datetime, timezone
+from email.utils import format_datetime
 from pathlib import Path
 from typing import Awaitable, Callable
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from xml.sax.saxutils import escape as xml_escape
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -313,8 +320,53 @@ def parse_http_range(header_val: str | None, total_size: int) -> tuple[int, int,
     return (start, end, True)
 
 
+def _direct_children(rows: list[dict], prefix: str) -> list[dict]:
+    """Return immediate children under `prefix`, synthesizing virtual parent folders."""
+    norm_prefix = "/" + prefix.strip("/")
+    children: dict[str, dict] = {}
+    for row in rows:
+        rp = "/" + str(row.get("remote_path", "")).strip("/")
+        if rp == norm_prefix:
+            continue
+        if norm_prefix == "/":
+            rel = rp.lstrip("/")
+        elif rp.startswith(norm_prefix + "/"):
+            rel = rp[len(norm_prefix) + 1 :]
+        else:
+            continue
+        if not rel:
+            continue
+        parts = rel.split("/", 1)
+        head = parts[0]
+        child_path = f"/{head}" if norm_prefix == "/" else f"{norm_prefix}/{head}"
+        if len(parts) == 1:
+            children[child_path] = row
+        else:
+            if child_path not in children:
+                children[child_path] = {
+                    "remote_path": child_path,
+                    "kind": "folder",
+                    "size": 0,
+                    "encrypted": 0,
+                    "created_at": row.get("created_at", ""),
+                }
+    return sorted(children.values(), key=lambda r: (0 if r.get("kind") == "folder" else 1, str(r.get("remote_path", ""))))
+
+
+def _http_date(iso_str: str | None) -> str:
+    try:
+        if iso_str:
+            dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return format_datetime(dt, usegmt=True)
+    except Exception:
+        pass
+    return format_datetime(datetime.now(timezone.utc), usegmt=True)
+
+
 class StreamingHTTPServer:
-    """Asyncio HTTP/1.1 Range server on 127.0.0.1 with per-session token auth."""
+    """Asyncio HTTP/1.1 Range, WebDAV, and JSON Index server on 127.0.0.1 with token auth."""
 
     def __init__(
         self,
@@ -324,10 +376,20 @@ class StreamingHTTPServer:
         port: int = 8091,
         token: str | None = None,
         thumb_resolver: Callable[[str], bytes | None] | None = None,
+        ls_resolver: Callable[[str], list[dict]] | None = None,
+        search_resolver: Callable[[str], list[dict]] | None = None,
+        mkdir_handler: Callable[[str], dict] | None = None,
+        upload_handler: Callable[[str, Path], Awaitable[dict]] | None = None,
+        delete_handler: Callable[[str], Awaitable[dict]] | None = None,
     ):
         self.cache = cache
         self.resolver = resolver
         self.thumb_resolver = thumb_resolver
+        self.ls_resolver = ls_resolver
+        self.search_resolver = search_resolver
+        self.mkdir_handler = mkdir_handler
+        self.upload_handler = upload_handler
+        self.delete_handler = delete_handler
         self.host = host
         self.port = port
         self.token = token or secrets.token_hex(16)
@@ -348,12 +410,42 @@ class StreamingHTTPServer:
         self.cache.close()
 
     def stream_url(self, remote_path: str) -> str:
-        from urllib.parse import quote
         return f"http://{self.host}:{self.port}/stream{quote(remote_path)}?token={self.token}"
 
     def thumb_url(self, remote_path: str) -> str:
-        from urllib.parse import quote
         return f"http://{self.host}:{self.port}/thumb{quote(remote_path)}?token={self.token}"
+
+    def dav_url(self, remote_path: str = "/") -> str:
+        norm = "/" + remote_path.strip("/")
+        suffix = "/" if norm == "/" else quote(norm)
+        return f"http://{self.host}:{self.port}/dav{suffix}?token={self.token}"
+
+    def _check_auth(self, qs: dict, headers: dict[str, str]) -> bool:
+        req_token = (qs.get("token") or [""])[0] or headers.get("x-tgfs-token", "")
+        if req_token and secrets.compare_digest(req_token, self.token):
+            return True
+        auth_hdr = headers.get("authorization", "")
+        if auth_hdr.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(auth_hdr[6:].strip()).decode("utf-8", errors="replace")
+                if ":" in decoded:
+                    _, pwd = decoded.split(":", 1)
+                    if secrets.compare_digest(pwd, self.token):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    async def _send_json(self, writer: asyncio.StreamWriter, payload: object, status: int = 200) -> None:
+        body = json.dumps(payload, indent=2).encode("utf-8")
+        hdr = (
+            f"HTTP/1.1 {status} OK\r\n"
+            f"Content-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii")
+        writer.write(hdr + body)
+        await writer.drain()
 
     async def _send_error(
         self, writer: asyncio.StreamWriter, code: int, reason: str, body_text: str | None = None, extra_headers: str = ""
@@ -370,6 +462,152 @@ class StreamingHTTPServer:
         writer.write(hdr + body)
         await writer.drain()
 
+    def _dav_response_xml(self, item: dict) -> str:
+        rp = "/" + str(item.get("remote_path", "")).strip("/")
+        is_dir = item.get("kind") == "folder" or rp == "/"
+        href = "/dav/" if rp == "/" else f"/dav{quote(rp)}" + ("/" if is_dir else "")
+        dname = "GHOST Drive" if rp == "/" else rp.rsplit("/", 1)[-1]
+        lastmod = _http_date(item.get("created_at"))
+        if is_dir:
+            props = (
+                f"<D:displayname>{xml_escape(dname)}</D:displayname>"
+                f"<D:resourcetype><D:collection/></D:resourcetype>"
+                f"<D:getlastmodified>{lastmod}</D:getlastmodified>"
+            )
+        else:
+            clean_name = rp[:-4] if rp.endswith(".enc") else rp
+            ctype = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
+            size = int(item.get("size") or 0)
+            props = (
+                f"<D:displayname>{xml_escape(dname)}</D:displayname>"
+                f"<D:resourcetype/>"
+                f"<D:getcontentlength>{size}</D:getcontentlength>"
+                f"<D:getcontenttype>{xml_escape(ctype)}</D:getcontenttype>"
+                f"<D:getlastmodified>{lastmod}</D:getlastmodified>"
+            )
+        return (
+            f"<D:response>"
+            f"<D:href>{xml_escape(href)}</D:href>"
+            f"<D:propstat><D:prop>{props}</D:prop>"
+            f"<D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+            f"</D:response>"
+        )
+
+    async def _handle_dav(
+        self,
+        method: str,
+        remote_path: str,
+        headers: dict[str, str],
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> bool:
+        """Handle WebDAV methods; returns True if response was sent, False to fall through to GET/HEAD stream."""
+        if method == "OPTIONS":
+            hdr = (
+                "HTTP/1.1 200 OK\r\n"
+                "DAV: 1\r\n"
+                "MS-Author-Via: DAV\r\n"
+                "Allow: OPTIONS, GET, HEAD, PROPFIND, MKCOL, PUT, DELETE\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(hdr)
+            await writer.drain()
+            return True
+
+        norm = "/" + remote_path.strip("/")
+        if method == "PROPFIND":
+            clen = int(headers.get("content-length") or 0)
+            if clen > 0:
+                await reader.readexactly(min(clen, 1024 * 1024))
+            depth = headers.get("depth", "1").strip()
+            target_item: dict | None = None
+            children: list[dict] = []
+            if norm == "/":
+                target_item = {"remote_path": "/", "kind": "folder", "size": 0}
+                if self.ls_resolver is not None and depth != "0":
+                    children = _direct_children(self.ls_resolver("/"), "/")
+            else:
+                try:
+                    target_item = self.resolver(norm)
+                except FileNotFoundError:
+                    if self.ls_resolver is not None:
+                        sub = self.ls_resolver(norm)
+                        if sub:
+                            target_item = {"remote_path": norm, "kind": "folder", "size": 0}
+                    if target_item is None:
+                        await self._send_error(writer, 404, "Not Found")
+                        return True
+                if target_item.get("kind") == "folder" and self.ls_resolver is not None and depth != "0":
+                    children = _direct_children(self.ls_resolver(norm), norm)
+
+            xml_items = [self._dav_response_xml(target_item)] + [self._dav_response_xml(c) for c in children]
+            body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<D:multistatus xmlns:D="DAV:">'
+                + "".join(xml_items)
+                + "</D:multistatus>"
+            ).encode("utf-8")
+            hdr = (
+                "HTTP/1.1 207 Multi-Status\r\n"
+                "Content-Type: application/xml; charset=utf-8\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(hdr + body)
+            await writer.drain()
+            return True
+
+        if method == "MKCOL":
+            if self.mkdir_handler is None or norm == "/":
+                await self._send_error(writer, 405, "Method Not Allowed")
+                return True
+            self.mkdir_handler(norm)
+            writer.write(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return True
+
+        if method == "PUT":
+            if self.upload_handler is None or norm == "/":
+                await self._send_error(writer, 405, "Method Not Allowed")
+                return True
+            if "content-length" not in headers:
+                await self._send_error(writer, 411, "Length Required")
+                return True
+            total_in = int(headers["content-length"])
+            if total_in < 0 or total_in > 2 * 1024 * 1024 * 1024:
+                await self._send_error(writer, 413, "Payload Too Large")
+                return True
+            fd, tmp_name = tempfile.mkstemp(prefix="tg-dav-put-")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                remaining = total_in
+                with tmp_path.open("wb") as fout:
+                    while remaining > 0:
+                        chunk = await asyncio.wait_for(reader.read(min(65536, remaining)), timeout=60.0)
+                        if not chunk:
+                            raise EOFError("Client disconnected during PUT")
+                        fout.write(chunk)
+                        remaining -= len(chunk)
+                await self.upload_handler(norm, tmp_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            writer.write(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return True
+
+        if method == "DELETE":
+            if self.delete_handler is None or norm == "/":
+                await self._send_error(writer, 405, "Method Not Allowed")
+                return True
+            await self.delete_handler(norm)
+            writer.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            return True
+
+        return False
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             raw_req = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
@@ -384,7 +622,8 @@ class StreamingHTTPServer:
                 await self._send_error(writer, 400, "Bad Request")
                 return
             method, target = req_line[0].upper(), req_line[1]
-            if method not in ("GET", "HEAD"):
+            allowed = ("GET", "HEAD", "OPTIONS", "PROPFIND", "MKCOL", "PUT", "DELETE")
+            if method not in allowed:
                 await self._send_error(writer, 405, "Method Not Allowed")
                 return
 
@@ -396,9 +635,37 @@ class StreamingHTTPServer:
 
             parsed = urlparse(target)
             qs = parse_qs(parsed.query)
-            req_token = (qs.get("token") or [""])[0] or headers.get("x-tgfs-token", "")
-            if not secrets.compare_digest(req_token, self.token):
-                await self._send_error(writer, 403, "Forbidden")
+            if not self._check_auth(qs, headers):
+                if parsed.path.startswith("/dav"):
+                    await self._send_error(
+                        writer,
+                        401,
+                        "Unauthorized",
+                        extra_headers='WWW-Authenticate: Basic realm="GHOST Drive"\r\n',
+                    )
+                else:
+                    await self._send_error(writer, 403, "Forbidden")
+                return
+
+            if parsed.path == "/api/list" and method == "GET":
+                if self.ls_resolver is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                prefix = (qs.get("prefix") or ["/"])[0]
+                await self._send_json(writer, _direct_children(self.ls_resolver(prefix), prefix))
+                return
+
+            if parsed.path == "/api/search" and method == "GET":
+                if self.search_resolver is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                q = (qs.get("q") or [""])[0]
+                await self._send_json(writer, self.search_resolver(q))
+                return
+
+            if parsed.path == "/api/stat" and method == "GET":
+                rpath = "/" + ((qs.get("path") or ["/"])[0]).strip("/")
+                await self._send_json(writer, self.resolver(rpath))
                 return
 
             if parsed.path.startswith("/thumb/") and self.thumb_resolver is not None:
@@ -420,10 +687,23 @@ class StreamingHTTPServer:
                 await writer.drain()
                 return
 
-            if not parsed.path.startswith("/stream/"):
+            if parsed.path == "/dav" or parsed.path.startswith("/dav/"):
+                sub_path = parsed.path[4:] if parsed.path.startswith("/dav/") else "/"
+                remote_path = "/" + unquote(sub_path).strip("/")
+                if await self._handle_dav(method, remote_path, headers, reader, writer):
+                    return
+                if method not in ("GET", "HEAD") or remote_path == "/":
+                    await self._send_error(writer, 405, "Method Not Allowed")
+                    return
+            elif parsed.path.startswith("/stream/"):
+                if method not in ("GET", "HEAD"):
+                    await self._send_error(writer, 405, "Method Not Allowed")
+                    return
+                remote_path = "/" + unquote(parsed.path[len("/stream/"):]).lstrip("/")
+            else:
                 await self._send_error(writer, 404, "Not Found")
                 return
-            remote_path = "/" + unquote(parsed.path[len("/stream/"):]).lstrip("/")
+
             meta = self.resolver(remote_path)
             if meta.get("kind") not in (None, "file"):
                 await self._send_error(writer, 404, "Not Found")

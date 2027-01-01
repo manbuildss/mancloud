@@ -667,5 +667,128 @@ class TestTelegramAndroidUpgrades(BaseTGFSTestCase):
         asyncio.run(_check_rt())
 
 
+class TestWebDAVAndIndexAPI(BaseTGFSTestCase):
+    """Tests for WebDAV (/dav/) and JSON Index API (/api/list, /api/search, /api/stat)."""
+
+    def test_webdav_propfind_get_mkcol_put_delete_and_api(self) -> None:
+        import base64
+        import urllib.request
+        import urllib.error
+        import tgfs_stream
+
+        payload = b"Hello WebDAV + SAF streaming world!" * 100
+        plain_path = self.tmp_dir / "demo.txt"
+        enc_path = self.tmp_dir / "demo.txt.enc"
+        plain_path.write_bytes(payload)
+        tgfs.encrypt_file(plain_path, enc_path)
+        enc_bytes = enc_path.read_bytes()
+        key = tgfs.get_vault_key()
+
+        remote_file = "/vault/movies/demo.txt.enc"
+        uploaded: dict[str, bytes] = {}
+        deleted: list[str] = []
+
+        with tgfs.init_db() as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, size, sha256, encrypted, tags, created_at) VALUES (?, 'file', 1, ?, 'abc', 1, '[\"sample\"]', '2026-01-01T00:00:00Z')",
+                (remote_file, len(payload)),
+            )
+            conn.commit()
+
+        async def run():
+            async def fetch_chunk(fkey: str, chunk_idx: int) -> bytes:
+                enc_start, enc_len, _ = tgfs_stream.tgfs2_frame_span(chunk_idx, len(payload))
+                return tgfs_stream.decrypt_tgfs2_frame(enc_bytes[enc_start : enc_start + enc_len], chunk_idx, key)
+
+            async def fake_upload(rpath: str, tmp_path: Path) -> dict:
+                uploaded[rpath] = tmp_path.read_bytes()
+                return {"remote_path": rpath}
+
+            async def fake_delete(rpath: str) -> dict:
+                deleted.append(rpath)
+                return {"deleted": rpath}
+
+            cache = tgfs_stream.BoundedLRUBlockCache(fetch_chunk, prefetch_ahead=0)
+            srv = tgfs_stream.StreamingHTTPServer(
+                cache,
+                tgfs.db_stat,
+                port=0,
+                ls_resolver=tgfs.db_ls,
+                search_resolver=tgfs.db_search,
+                mkdir_handler=tgfs.db_mkdir,
+                upload_handler=fake_upload,
+                delete_handler=fake_delete,
+            )
+            await srv.start()
+            try:
+                base = f"http://{srv.host}:{srv.port}"
+                basic_hdr = "Basic " + base64.b64encode(f"ghost:{srv.token}".encode()).decode("ascii")
+
+                def _http_checks():
+                    # 1. /api/list virtual folder hierarchy & /api/search
+                    req_ls = urllib.request.Request(f"{base}/api/list?prefix=/&token={srv.token}")
+                    with urllib.request.urlopen(req_ls) as r:
+                        root_items = json.loads(r.read())
+                    self.assertEqual([i["remote_path"] for i in root_items], ["/vault"])
+                    self.assertEqual(root_items[0]["kind"], "folder")
+
+                    req_srch = urllib.request.Request(f"{base}/api/search?q=sample&token={srv.token}")
+                    with urllib.request.urlopen(req_srch) as r:
+                        hits = json.loads(r.read())
+                    self.assertEqual([h["remote_path"] for h in hits], [remote_file])
+
+                    # 2. WebDAV PROPFIND with Basic Auth
+                    req_pf = urllib.request.Request(
+                        f"{base}/dav/vault/",
+                        method="PROPFIND",
+                        headers={"Authorization": basic_hdr, "Depth": "1"},
+                    )
+                    with urllib.request.urlopen(req_pf) as r:
+                        self.assertEqual(r.status, 207)
+                        xml_text = r.read().decode("utf-8")
+                    self.assertIn("/dav/vault/movies/", xml_text)
+
+                    # 3. WebDAV Range GET
+                    req_get = urllib.request.Request(
+                        f"{base}/dav{remote_file}",
+                        headers={"Authorization": basic_hdr, "Range": "bytes=0-19"},
+                    )
+                    with urllib.request.urlopen(req_get) as r:
+                        self.assertEqual(r.status, 206)
+                        self.assertEqual(r.read(), payload[:20])
+
+                    # 4. WebDAV MKCOL, PUT, DELETE
+                    req_mk = urllib.request.Request(f"{base}/dav/newdir", method="MKCOL", headers={"Authorization": basic_hdr})
+                    with urllib.request.urlopen(req_mk) as r:
+                        self.assertEqual(r.status, 201)
+                    self.assertEqual(tgfs.db_stat("/newdir")["kind"], "folder")
+
+                    req_put = urllib.request.Request(
+                        f"{base}/dav/newdir/up.bin",
+                        data=b"upload-body-123",
+                        method="PUT",
+                        headers={"Authorization": basic_hdr, "Content-Length": "15"},
+                    )
+                    with urllib.request.urlopen(req_put) as r:
+                        self.assertEqual(r.status, 201)
+                    self.assertEqual(uploaded["/newdir/up.bin"], b"upload-body-123")
+
+                    req_del = urllib.request.Request(f"{base}/dav{remote_file}", method="DELETE", headers={"Authorization": basic_hdr})
+                    with urllib.request.urlopen(req_del) as r:
+                        self.assertEqual(r.status, 204)
+                    self.assertEqual(deleted, [remote_file])
+
+                    # 5. Unauthenticated /dav/ returns 401 Basic challenge
+                    with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                        urllib.request.urlopen(f"{base}/dav/")
+                    self.assertEqual(ctx401.exception.code, 401)
+
+                await asyncio.to_thread(_http_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     unittest.main()
