@@ -520,6 +520,79 @@ def db_ls(prefix: str = "/") -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def _fmt_bytes(num: int) -> str:
+    val = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{int(val)} {unit}" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num} B"
+
+
+def db_tree(prefix: str = "/", max_depth: int = 3, include_files: bool = True, output_format: str = "text") -> dict:
+    norm = "/" + prefix.strip("/")
+    rows = db_ls(norm)
+    nodes: dict[str, dict] = {
+        norm: {"name": "/" if norm == "/" else norm.rsplit("/", 1)[-1], "path": norm, "kind": "folder", "size": 0, "file_count": 0, "children": []}
+    }
+    for r in rows:
+        rp = r["remote_path"]
+        if rp == norm:
+            continue
+        rel = rp[len(norm):].strip("/") if norm != "/" else rp.strip("/")
+        if not rel:
+            continue
+        parts = rel.split("/")
+        cur_path = norm
+        for idx, part in enumerate(parts):
+            is_last = idx == len(parts) - 1
+            nxt_path = f"/{part}" if cur_path == "/" else f"{cur_path}/{part}"
+            if nxt_path not in nodes:
+                is_file = is_last and r.get("kind") == "file"
+                nd = {
+                    "name": part,
+                    "path": nxt_path,
+                    "kind": "file" if is_file else "folder",
+                    "size": int(r.get("size") or 0) if is_file else 0,
+                    "file_count": 1 if is_file else 0,
+                    "children": [],
+                }
+                nodes[nxt_path] = nd
+                if idx < max_depth and (include_files or not is_file):
+                    nodes[cur_path]["children"].append(nd)
+            if is_last and r.get("kind") == "file":
+                fsize = int(r.get("size") or 0)
+                anc = cur_path
+                while True:
+                    if anc in nodes:
+                        nodes[anc]["size"] += fsize
+                        nodes[anc]["file_count"] += 1
+                    if anc == norm:
+                        break
+                    anc = "/" if anc.count("/") <= 1 else anc.rsplit("/", 1)[0]
+            cur_path = nxt_path
+
+    root = nodes[norm]
+    if output_format == "json":
+        return root
+
+    lines = [f"{root['path']} ({root['file_count']} files, {_fmt_bytes(root['size'])})"]
+
+    def _walk(node: dict, pad: str) -> None:
+        kids = node.get("children") or []
+        for i, ch in enumerate(kids):
+            is_last = i == len(kids) - 1
+            branch = "└── " if is_last else "├── "
+            if ch["kind"] == "folder":
+                lines.append(f"{pad}{branch}{ch['name']}/ ({ch['file_count']} files, {_fmt_bytes(ch['size'])})")
+                _walk(ch, pad + ("    " if is_last else "│   "))
+            else:
+                lines.append(f"{pad}{branch}{ch['name']} ({_fmt_bytes(ch['size'])})")
+
+    _walk(root, "")
+    return {"prefix": norm, "file_count": root["file_count"], "total_size": root["size"], "tree": "\n".join(lines)}
+
+
 def db_stat(remote_path: str) -> dict:
     norm = "/" + remote_path.strip("/")
     with closing(init_db()) as conn:
@@ -1099,6 +1172,79 @@ def _read_micro_thumb(remote_path: str) -> bytes | None:
     return aes.decrypt(data[:12], data[12:], b"tgfs-thumb-v1")
 
 
+_THUMB_INFLIGHT: dict[str, asyncio.Future] = {}
+_THUMB_NEG_CACHE: dict[str, float] = {}
+_THUMB_SEM: asyncio.Semaphore | None = None
+
+
+async def _get_or_generate_thumb(remote_path: str) -> bytes | None:
+    """Return cached encrypted micro-thumbnail, or lazily generate one from bounded head range."""
+    existing = _read_micro_thumb(remote_path)
+    if existing:
+        return existing
+    now_ts = asyncio.get_running_loop().time()
+    neg_until = _THUMB_NEG_CACHE.get(remote_path, 0.0)
+    if now_ts < neg_until:
+        return None
+    if remote_path in _THUMB_INFLIGHT:
+        return await asyncio.shield(_THUMB_INFLIGHT[remote_path])
+
+    try:
+        meta = db_stat(remote_path)
+    except FileNotFoundError:
+        return None
+    if meta.get("kind") != "file":
+        return None
+    clean_name = meta["remote_path"].removesuffix(".enc")
+    ext = Path(clean_name).suffix.lower()
+    tsize = int(meta.get("size") or 0)
+    if tsize <= 0 or (ext not in IMAGE_EXTS and ext not in VIDEO_EXTS):
+        _THUMB_NEG_CACHE[remote_path] = now_ts + 600.0
+        return None
+    if ext in IMAGE_EXTS and tsize > 25 * 1024 * 1024:
+        _THUMB_NEG_CACHE[remote_path] = now_ts + 600.0
+        return None
+
+    global _THUMB_SEM
+    if _THUMB_SEM is None:
+        _THUMB_SEM = asyncio.Semaphore(2)
+    fut = asyncio.get_running_loop().create_future()
+    _THUMB_INFLIGHT[remote_path] = fut
+    try:
+        async with _THUMB_SEM:
+            rt = get_stream_runtime()
+            await rt.ensure_connected()
+            head_limit = tsize if ext in IMAGE_EXTS else min(tsize, 4 * 1024 * 1024)
+            head_bytes = await rt.cache.read_range(meta["remote_path"], 0, head_limit - 1, tsize)
+            with tempfile.TemporaryDirectory(prefix="tg-lazythumb-") as tmp:
+                tmp_src = Path(tmp) / (Path(clean_name).name or f"media{ext}")
+                tmp_src.write_bytes(head_bytes)
+                tpath_str, mmeta = await asyncio.to_thread(_generate_micro_thumb_and_meta, tmp_src, meta["remote_path"])
+            if tpath_str:
+                with closing(init_db()) as conn:
+                    conn.execute(
+                        "UPDATE files SET thumb_path = ?, media_meta = ? WHERE remote_path = ?",
+                        (tpath_str, json.dumps(mmeta), meta["remote_path"]),
+                    )
+                    conn.commit()
+                result = _read_micro_thumb(meta["remote_path"])
+            else:
+                _THUMB_NEG_CACHE[remote_path] = asyncio.get_running_loop().time() + 600.0
+                result = None
+        if not fut.done():
+            fut.set_result(result)
+        return result
+    except Exception:
+        _THUMB_NEG_CACHE[remote_path] = asyncio.get_running_loop().time() + 600.0
+        if not fut.done():
+            fut.set_result(None)
+        return None
+    finally:
+        if not fut.done():
+            fut.set_result(None)
+        _THUMB_INFLIGHT.pop(remote_path, None)
+
+
 def _generate_micro_thumb_and_meta(src: Path, remote_path: str) -> tuple[str, dict]:
     """Generate an encrypted <=15 KiB WebP micro-thumbnail and media_meta dict for images/videos."""
     if not src.is_file():
@@ -1319,7 +1465,10 @@ async def tg_read(
     tail_lines: int | None = None,
     inner_path: str | None = None,
     decrypt: bool = True,
+    format: str = "raw",
 ) -> dict:
+    if format == "auto" and dest_path is None and all(v is None for v in (offset, length, start_line, end_line, tail_lines, inner_path)):
+        return await tg_inspect(remote_path)
     meta = db_stat(remote_path)
     msg_ids = _parse_msg_ids(meta)
     if meta["kind"] != "file" or not msg_ids:
@@ -1617,6 +1766,351 @@ async def tg_patch(
         )
     res["patched_mode"] = m
     return res
+
+
+_CODE_EXTS = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".kt", ".java", ".go", ".rs",
+    ".c", ".cpp", ".h", ".sh", ".sql", ".css", ".html", ".md",
+}
+
+
+def _parse_page_range(pages: str | None, total_pages: int) -> list[int]:
+    if total_pages <= 0:
+        return []
+    raw = (pages or "1-5").strip()
+    out: list[int] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a_s, b_s = part.split("-", 1)
+            a = max(1, int(a_s))
+            b = min(total_pages, int(b_s))
+            for p in range(a, b + 1):
+                if p not in out:
+                    out.append(p)
+        else:
+            p = int(part)
+            if 1 <= p <= total_pages and p not in out:
+                out.append(p)
+        if len(out) >= 10:
+            break
+    return out[:10]
+
+
+def _md_table(rows: list[list[str]], max_cols: int = 20) -> str:
+    if not rows:
+        return "(empty table)"
+    trimmed = [[str(c).replace("\n", " ").replace("|", "\\|")[:120] for c in r[:max_cols]] for r in rows]
+    width = max(len(r) for r in trimmed)
+    norm = [r + [""] * (width - len(r)) for r in trimmed]
+    hdr = "| " + " | ".join(norm[0]) + " |"
+    sep = "| " + " | ".join(["---"] * width) + " |"
+    body = ["| " + " | ".join(r) + " |" for r in norm[1:]]
+    return "\n".join([hdr, sep] + body)
+
+
+def _read_zip_xml(zf, entry: str, max_bytes: int = 4 * 1024 * 1024) -> bytes:
+    with zf.open(entry, "r") as fin:
+        raw = fin.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{entry} exceeds {max_bytes // (1024 * 1024)} MiB inspection limit")
+    return raw
+
+
+def _inspect_zip_office(stream_io, ext: str, sheet: str | int | None, row_start: int, max_rows: int, max_cols: int, max_chars: int) -> dict:
+    import xml.etree.ElementTree as ET
+    import zipfile as _zipfile
+
+    MAX_XML = 4 * 1024 * 1024
+    with _zipfile.ZipFile(stream_io, "r") as zf:
+        names = set(zf.namelist())
+        if ext == ".docx":
+            if "word/document.xml" not in names:
+                raise ValueError("Invalid DOCX: missing word/document.xml")
+            raw_xml = _read_zip_xml(zf, "word/document.xml", MAX_XML)
+            root = ET.fromstring(raw_xml)
+            ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+            lines: list[str] = []
+            for el in root.findall(".//w:body/*", ns):
+                tag = el.tag.rsplit("}", 1)[-1]
+                if tag == "p":
+                    txt = "".join(t.text or "" for t in el.findall(".//w:t", ns)).strip()
+                    if not txt:
+                        continue
+                    pstyle = el.find(".//w:pStyle", ns)
+                    val = pstyle.attrib.get(f"{{{ns['w']}}}val", "") if pstyle is not None else ""
+                    if val.startswith("Heading1"):
+                        lines.append(f"# {txt}")
+                    elif val.startswith("Heading2"):
+                        lines.append(f"## {txt}")
+                    elif val.startswith("Heading"):
+                        lines.append(f"### {txt}")
+                    else:
+                        lines.append(txt)
+                elif tag == "tbl":
+                    trows: list[list[str]] = []
+                    for tr in el.findall(".//w:tr", ns)[:max_rows]:
+                        cells = ["".join(t.text or "" for t in tc.findall(".//w:t", ns)).strip() for tc in tr.findall("./w:tc", ns)]
+                        if cells:
+                            trows.append(cells)
+                    if trows:
+                        lines.append(_md_table(trows, max_cols=max_cols))
+            out_text = "\n\n".join(lines)
+            return {"format": "docx", "paragraphs": len(lines), "truncated": len(out_text) > max_chars, "content": out_text[:max_chars]}
+
+        if ext == ".xlsx":
+            wb_xml = _read_zip_xml(zf, "xl/workbook.xml", MAX_XML) if "xl/workbook.xml" in names else b""
+            sheets: list[str] = []
+            if wb_xml:
+                wb_root = ET.fromstring(wb_xml)
+                for s_el in wb_root.iter():
+                    if s_el.tag.endswith("}sheet") or s_el.tag == "sheet":
+                        sheets.append(s_el.attrib.get("name", f"Sheet{len(sheets)+1}"))
+            sst: list[str] = []
+            if "xl/sharedStrings.xml" in names:
+                sst_root = ET.fromstring(_read_zip_xml(zf, "xl/sharedStrings.xml", MAX_XML))
+                for si in sst_root:
+                    sst.append("".join(el.text or "" for el in si.iter() if el.tag.endswith("}t") or el.tag == "t"))
+            sheet_idx = 1
+            if isinstance(sheet, int):
+                sheet_idx = max(1, sheet)
+            elif isinstance(sheet, str) and sheet in sheets:
+                sheet_idx = sheets.index(sheet) + 1
+            target_sheet = f"xl/worksheets/sheet{sheet_idx}.xml"
+            if target_sheet not in names:
+                sheet_files = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                if not sheet_files:
+                    raise ValueError("Invalid XLSX: no worksheets found")
+                target_sheet = sheet_files[0]
+            s_root = ET.fromstring(_read_zip_xml(zf, target_sheet, MAX_XML))
+            parsed_rows: list[list[str]] = []
+            for row_el in s_root.iter():
+                if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
+                    continue
+                r_vals: list[str] = []
+                for c_el in row_el:
+                    if not (c_el.tag.endswith("}c") or c_el.tag == "c"):
+                        continue
+                    ctype = c_el.attrib.get("t", "")
+                    val_str = ""
+                    for ch in c_el:
+                        if ch.tag.endswith("}v") or ch.tag == "v":
+                            raw_v = ch.text or ""
+                            if ctype == "s" and raw_v.isdigit() and int(raw_v) < len(sst):
+                                val_str = sst[int(raw_v)]
+                            else:
+                                val_str = raw_v
+                        elif ch.tag.endswith("}is") or ch.tag == "is":
+                            val_str = "".join(t.text or "" for t in ch.iter() if t.tag.endswith("}t") or t.tag == "t")
+                    r_vals.append(val_str)
+                if r_vals:
+                    parsed_rows.append(r_vals)
+            start_i = max(0, row_start - 1)
+            sliced = parsed_rows[start_i : start_i + max_rows]
+            md = _md_table(sliced, max_cols=max_cols)
+            return {"format": "xlsx", "sheets": sheets, "active_sheet": target_sheet, "total_rows_scanned": len(parsed_rows), "content": md[:max_chars]}
+
+        if ext == ".pptx":
+            slides = sorted(
+                (n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml")),
+                key=lambda p: int("".join(ch for ch in Path(p).stem if ch.isdigit()) or "0"),
+            )
+            parts_out: list[str] = []
+            for sname in slides[:15]:
+                sroot = ET.fromstring(_read_zip_xml(zf, sname, MAX_XML))
+                texts = [el.text.strip() for el in sroot.iter() if (el.tag.endswith("}t") or el.tag == "t") and el.text and el.text.strip()]
+                if texts:
+                    parts_out.append(f"## {Path(sname).stem}\n" + "\n".join(texts))
+            joined = "\n\n".join(parts_out)
+            return {"format": "pptx", "total_slides": len(slides), "truncated": len(joined) > max_chars, "content": joined[:max_chars]}
+    raise ValueError(f"Unsupported office zip format: {ext}")
+
+
+async def tg_inspect(
+    remote_path: str,
+    pages: str | None = None,
+    sheet: str | int | None = None,
+    row_start: int = 1,
+    max_rows: int = 50,
+    max_cols: int = 20,
+    max_chars: int = 16000,
+    outline: bool = False,
+    line_numbers: bool = False,
+) -> dict:
+    """Inspect and format PDFs, DOCX, XLSX, PPTX, CSV, JSON, TOML, or code without downloading the full file."""
+    meta = db_stat(remote_path)
+    if meta["kind"] != "file":
+        raise ValueError(f"Not an inspectable file: {remote_path}")
+    tsize = int(meta.get("size") or 0)
+    clean_name = meta["remote_path"].removesuffix(".enc")
+    ext = Path(clean_name).suffix.lower()
+
+    rt = get_stream_runtime()
+    await rt.ensure_connected()
+
+    if ext in (".docx", ".xlsx", ".pptx"):
+        loop = asyncio.get_running_loop()
+        sio = RangeStreamIO(loop, rt.cache, meta["remote_path"], tsize)
+        out = await asyncio.to_thread(_inspect_zip_office, sio, ext, sheet, row_start, max_rows, max_cols, max_chars)
+        out["remote_path"] = meta["remote_path"]
+        out["size"] = tsize
+        return out
+
+    if ext == ".pdf":
+        import pypdf
+        loop = asyncio.get_running_loop()
+        sio = RangeStreamIO(loop, rt.cache, meta["remote_path"], tsize)
+        def _read_pdf() -> dict:
+            reader = pypdf.PdfReader(sio)
+            total_pages = len(reader.pages)
+            sel = _parse_page_range(pages, total_pages)
+            chunks = []
+            for pno in sel:
+                txt = (reader.pages[pno - 1].extract_text() or "").strip()
+                chunks.append(f"--- Page {pno}/{total_pages} ---\n{txt}")
+            joined = "\n\n".join(chunks)
+            return {
+                "remote_path": meta["remote_path"],
+                "format": "pdf",
+                "total_pages": total_pages,
+                "pages_returned": sel,
+                "truncated": len(joined) > max_chars,
+                "content": joined[:max_chars],
+            }
+        return await asyncio.to_thread(_read_pdf)
+
+    # Bounded text-based formats (<= 512 KiB head)
+    read_len = min(tsize, 524288)
+    raw = await rt.cache.read_range(meta["remote_path"], 0, read_len - 1, tsize) if read_len > 0 else b""
+    text = raw.decode("utf-8", errors="replace")
+
+    if ext in (".csv", ".tsv"):
+        import csv as _csv
+        import io as _io
+        delim = "\t" if ext == ".tsv" else ","
+        reader = _csv.reader(_io.StringIO(text), delimiter=delim)
+        rows = []
+        for idx, r in enumerate(reader, 1):
+            if idx >= row_start:
+                rows.append(r)
+            if len(rows) >= max_rows:
+                break
+        md = _md_table(rows, max_cols=max_cols)
+        return {"remote_path": meta["remote_path"], "format": ext.lstrip("."), "rows_shown": len(rows), "content": md[:max_chars]}
+
+    if ext in (".json", ".toml"):
+        try:
+            if ext == ".json":
+                obj = json.loads(text)
+                pretty = json.dumps(obj, indent=2, ensure_ascii=False)
+            else:
+                import tomllib
+                obj = tomllib.loads(text)
+                pretty = json.dumps(obj, indent=2, ensure_ascii=False)
+            return {"remote_path": meta["remote_path"], "format": ext.lstrip("."), "truncated": len(pretty) > max_chars, "content": pretty[:max_chars]}
+        except Exception:
+            pass
+
+    if ext == ".py" and outline:
+        import ast as _ast
+        try:
+            tree = _ast.parse(text)
+            symbols: list[dict] = []
+            for node in tree.body:
+                if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                    symbols.append({
+                        "kind": "class" if isinstance(node, _ast.ClassDef) else "func",
+                        "name": node.name,
+                        "start_line": node.lineno,
+                        "end_line": getattr(node, "end_lineno", node.lineno),
+                    })
+            return {"remote_path": meta["remote_path"], "format": "python-outline", "symbols": symbols}
+        except SyntaxError:
+            pass
+
+    if outline and ext in _CODE_EXTS:
+        import re as _re
+        rx = _re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:def|class|function|func|fn|struct|interface)\s+([A-Za-z_][A-Za-z0-9_]*)")
+        symbols = []
+        for lno, ln in enumerate(text.splitlines(), 1):
+            m = rx.match(ln)
+            if m:
+                symbols.append({"name": m.group(1), "line": lno, "signature": ln.strip()[:120]})
+        return {"remote_path": meta["remote_path"], "format": "code-outline", "symbols": symbols[:200]}
+
+    if line_numbers:
+        numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(text.splitlines()[:max_rows], 1))
+        return {"remote_path": meta["remote_path"], "format": ext.lstrip(".") or "text", "content": numbered[:max_chars]}
+
+    return {"remote_path": meta["remote_path"], "format": ext.lstrip(".") or "text", "truncated": len(text) > max_chars, "content": text[:max_chars]}
+
+
+_DEFAULT_ORGANIZE_RULES: list[tuple[set[str], list[str], str]] = [
+    ({".pdf", ".docx", ".doc", ".pptx", ".txt", ".md"}, ["docs"], "/Docs"),
+    ({".xlsx", ".csv", ".tsv", ".json", ".toml", ".db"}, ["data"], "/Data"),
+    (IMAGE_EXTS, ["media", "image"], "/Media/Images"),
+    (VIDEO_EXTS, ["media", "video"], "/Media/Videos"),
+    (_CODE_EXTS - {".md"}, ["code"], "/Code"),
+    ({".zip", ".zst", ".tar", ".apk"}, ["archive"], "/Archives"),
+]
+
+
+def tg_organize(
+    prefix: str = "/",
+    auto_tag: bool = True,
+    move_files: bool = False,
+    dry_run: bool = True,
+) -> dict:
+    """Classify indexed TGFS files by format, merge tags, and optionally sort into clean folders (dry_run=True by default)."""
+    items = db_ls(prefix)
+    tag_updates: list[dict] = []
+    moves: list[dict] = []
+    skipped_collisions: list[dict] = []
+    existing_paths = {it["remote_path"] for it in db_ls("/")}
+
+    for it in items:
+        if it.get("kind") != "file":
+            continue
+        rp = it["remote_path"]
+        clean_name = rp.removesuffix(".enc")
+        if clean_name.endswith(".tar.zst"):
+            ext = ".zst"
+        else:
+            ext = Path(clean_name).suffix.lower()
+        matched_rule = next(((tgs, dest) for exts, tgs, dest in _DEFAULT_ORGANIZE_RULES if ext in exts), None)
+        if not matched_rule:
+            continue
+        rule_tags, target_dir = matched_rule
+        cur_tags = json.loads(it.get("tags") or "[]")
+        merged_tags = _normalize_tags(cur_tags + rule_tags)
+        if auto_tag and merged_tags != cur_tags:
+            tag_updates.append({"remote_path": rp, "tags": merged_tags})
+            if not dry_run:
+                tg_tag(rp, merged_tags)
+        if move_files:
+            leaf = rp.rsplit("/", 1)[-1]
+            target_path = f"{target_dir}/{leaf}"
+            if rp != target_path and not rp.startswith(target_dir + "/"):
+                if target_path in existing_paths:
+                    skipped_collisions.append({"from": rp, "to": target_path, "reason": "exists"})
+                else:
+                    moves.append({"from": rp, "to": target_path})
+                    existing_paths.add(target_path)
+                    if not dry_run:
+                        db_mkdir(target_dir)
+                        db_move(rp, target_dir, leaf)
+
+    return {
+        "dry_run": dry_run,
+        "scanned": len(items),
+        "tag_updates_count": len(tag_updates),
+        "moves_count": len(moves),
+        "tag_updates": tag_updates[:50],
+        "moves": moves[:50],
+        "skipped_collisions": skipped_collisions[:20],
+    }
 
 
 async def tg_rm(
@@ -2101,7 +2595,7 @@ class StreamingRuntime:
                     host=self.host,
                     port=self.port,
                     token=self._get_or_create_serve_token(),
-                    thumb_resolver=_read_micro_thumb,
+                    thumb_resolver=_get_or_generate_thumb,
                     ls_resolver=db_ls,
                     search_resolver=db_search,
                     mkdir_handler=db_mkdir,
@@ -2377,6 +2871,9 @@ TOOLS = [
     {"name": "tg_patch", "description": "Safely patch or append to a remote TGFS file with optional SHA-256 optimistic concurrency check.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "mode": {"type": "string", "enum": ["search_replace", "replace_lines", "append"], "default": "search_replace"}, "old_text": {"type": "string"}, "new_text": {"type": "string", "default": ""}, "start_line": {"type": "integer"}, "end_line": {"type": "integer"}, "append_text": {"type": "string"}, "expected_sha256": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_write", "description": "Upload a local file directly to Telegram.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_path": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path", "remote_path"]}},
     {"name": "tg_mkdir", "description": "Create a virtual folder in TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
+    {"name": "tg_tree", "description": "Show a compact hierarchical tree view of cloud folders with rolled-up file counts and sizes.", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}, "max_depth": {"type": "integer", "default": 3}, "include_files": {"type": "boolean", "default": True}, "output_format": {"type": "string", "enum": ["text", "json"], "default": "text"}}}},
+    {"name": "tg_inspect", "description": "Inspect & format PDF (page range), DOCX, XLSX/CSV (Markdown table), PPTX, JSON/TOML, or code outline without downloading the whole file.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}, "pages": {"type": "string"}, "sheet": {"type": "string"}, "row_start": {"type": "integer", "default": 1}, "max_rows": {"type": "integer", "default": 50}, "max_cols": {"type": "integer", "default": 20}, "max_chars": {"type": "integer", "default": 16000}, "outline": {"type": "boolean", "default": False}, "line_numbers": {"type": "boolean", "default": False}}, "required": ["remote_path"]}},
+    {"name": "tg_organize", "description": "Auto-tag and optionally sort messy cloud files into /Docs, /Data, /Media, /Code, /Archives (dry_run=True by default).", "inputSchema": {"type": "object", "properties": {"prefix": {"type": "string", "default": "/"}, "auto_tag": {"type": "boolean", "default": True}, "move_files": {"type": "boolean", "default": False}, "dry_run": {"type": "boolean", "default": True}}}},
     {"name": "tg_rm", "description": "Delete a file from Telegram and TGFS index.", "inputSchema": {"type": "object", "properties": {"remote_path": {"type": "string"}}, "required": ["remote_path"]}},
     {"name": "tg_offload", "description": "Compress (zstd or seekable zip), AES-256-GCM encrypt, upload to Telegram, replace local file/folder with .tgstub pointer, and free phone storage.", "inputSchema": {"type": "object", "properties": {"local_path": {"type": "string"}, "remote_dir": {"type": "string", "default": "/vault"}, "encrypt": {"type": "boolean", "default": True}, "keep_local": {"type": "boolean", "default": False}, "archive_format": {"type": "string", "enum": ["zst", "zip"], "default": "zst"}, "tags": {"type": "array", "items": {"type": "string"}}, "topic_id": {"type": "integer"}}, "required": ["local_path"]}},
     {"name": "tg_hydrate", "description": "Restore a .tgstub pointer back to local disk with SHA-256 verification and AES-256-GCM decryption.", "inputSchema": {"type": "object", "properties": {"stub_path": {"type": "string"}, "target_dir": {"type": "string"}}, "required": ["stub_path"]}},
@@ -2406,7 +2903,7 @@ async def run_mcp():
             params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
             try:
                 if method == "initialize":
-                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.5.0"}}}
+                    resp = {"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "teledrive-mcp", "version": "1.6.0"}}}
                 elif method == "tools/list":
                     resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
                 elif method == "tools/call":
@@ -2414,6 +2911,13 @@ async def run_mcp():
                     a = params.get("arguments") or {}
                     if name == "tg_ls":
                         out = db_ls(a.get("prefix", "/"))
+                    elif name == "tg_tree":
+                        out = db_tree(
+                            a.get("prefix", "/"),
+                            max_depth=int(a.get("max_depth", 3)),
+                            include_files=bool(a.get("include_files", True)),
+                            output_format=a.get("output_format", "text"),
+                        )
                     elif name == "tg_stat":
                         out = db_stat(a["remote_path"])
                     elif name == "tg_search":
@@ -2433,6 +2937,26 @@ async def run_mcp():
                             tail_lines=a.get("tail_lines"),
                             inner_path=a.get("inner_path"),
                             decrypt=bool(a.get("decrypt", True)),
+                            format=a.get("format", "raw"),
+                        )
+                    elif name == "tg_inspect":
+                        out = await tg_inspect(
+                            a["remote_path"],
+                            pages=a.get("pages"),
+                            sheet=a.get("sheet"),
+                            row_start=int(a.get("row_start", 1)),
+                            max_rows=int(a.get("max_rows", 50)),
+                            max_cols=int(a.get("max_cols", 20)),
+                            max_chars=int(a.get("max_chars", 16000)),
+                            outline=bool(a.get("outline", False)),
+                            line_numbers=bool(a.get("line_numbers", False)),
+                        )
+                    elif name == "tg_organize":
+                        out = tg_organize(
+                            prefix=a.get("prefix", "/"),
+                            auto_tag=bool(a.get("auto_tag", True)),
+                            move_files=bool(a.get("move_files", False)),
+                            dry_run=bool(a.get("dry_run", True)),
                         )
                     elif name == "tg_grep":
                         out = await tg_grep(

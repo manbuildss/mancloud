@@ -976,9 +976,66 @@ class StreamingHTTPServer:
                         await self._send_error(writer, 404, "Not Found")
                 return
 
+            if parsed.path == "/api/tree" and method == "GET":
+                if self.ls_resolver is None:
+                    await self._send_error(writer, 501, "Not Implemented")
+                    return
+                prefix = (qs.get("prefix") or ["/"])[0]
+                norm_p = "/" + prefix.strip("/")
+                try:
+                    max_depth = int((qs.get("max_depth") or ["3"])[0])
+                except ValueError:
+                    await self._send_error(writer, 400, "Bad Request")
+                    return
+                rows = self.ls_resolver(norm_p)
+                nodes: dict[str, dict] = {
+                    norm_p: {"name": "/" if norm_p == "/" else norm_p.rsplit("/", 1)[-1], "path": norm_p, "kind": "folder", "size": 0, "file_count": 0, "children": []}
+                }
+                for r in rows:
+                    rp = r["remote_path"]
+                    if rp == norm_p:
+                        continue
+                    rel = rp[len(norm_p):].strip("/") if norm_p != "/" else rp.strip("/")
+                    if not rel:
+                        continue
+                    parts = rel.split("/")
+                    cur_path = norm_p
+                    for idx, part in enumerate(parts):
+                        is_last = idx == len(parts) - 1
+                        nxt_path = f"/{part}" if cur_path == "/" else f"{cur_path}/{part}"
+                        if nxt_path not in nodes:
+                            is_file = is_last and r.get("kind") == "file"
+                            nd = {
+                                "name": part,
+                                "path": nxt_path,
+                                "kind": "file" if is_file else "folder",
+                                "size": int(r.get("size") or 0) if is_file else 0,
+                                "file_count": 1 if is_file else 0,
+                                "children": [],
+                            }
+                            nodes[nxt_path] = nd
+                            if idx < max_depth:
+                                nodes[cur_path]["children"].append(nd)
+                        if is_last and r.get("kind") == "file":
+                            fsize = int(r.get("size") or 0)
+                            anc = cur_path
+                            while True:
+                                if anc in nodes:
+                                    nodes[anc]["size"] += fsize
+                                    nodes[anc]["file_count"] += 1
+                                if anc == norm_p:
+                                    break
+                                anc = "/" if anc.count("/") <= 1 else anc.rsplit("/", 1)[0]
+                        cur_path = nxt_path
+                await self._send_json(writer, nodes[norm_p])
+                return
+
             if parsed.path.startswith("/thumb/") and self.thumb_resolver is not None:
+                import inspect as _inspect
                 remote_path = "/" + unquote(parsed.path[len("/thumb/"):]).strip("/")
                 thumb_bytes = self.thumb_resolver(remote_path)
+                if _inspect.isawaitable(thumb_bytes):
+                    thumb_bytes = await thumb_bytes
                 if not thumb_bytes:
                     await self._send_error(writer, 404, "Thumbnail Not Found")
                     return
@@ -987,6 +1044,7 @@ class StreamingHTTPServer:
                     f"HTTP/1.1 200 OK\r\n"
                     f"Content-Type: {ctype}\r\n"
                     f"Content-Length: {len(thumb_bytes)}\r\n"
+                    f"Cache-Control: private, max-age=86400\r\n"
                     f"Connection: close\r\n\r\n"
                 ).encode("ascii")
                 writer.write(hdr)

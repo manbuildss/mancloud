@@ -1159,5 +1159,141 @@ class TestPowerUpgrades(BaseTGFSTestCase):
         asyncio.run(_run())
 
 
+class TestFormatIntelligence(BaseTGFSTestCase):
+    """Tests for db_tree, /api/tree, tg_inspect (CSV/AST/DOCX), tg_organize, and async thumb_resolver."""
+
+    def test_tree_and_organize_dry_run_and_apply(self) -> None:
+        with tgfs.closing(tgfs.init_db()) as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) "
+                "VALUES (?, 'file', ?, ?, ?, ?, ?, 0, '2027-01-01T00:00:00Z')",
+                ("/vault/notes.pdf", 301, "[301]", "[1024]", 1024, "a" * 64),
+            )
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) "
+                "VALUES (?, 'file', ?, ?, ?, ?, ?, 0, '2027-01-01T00:00:00Z')",
+                ("/vault/app.py", 302, "[302]", "[512]", 512, "b" * 64),
+            )
+            conn.commit()
+
+        t = tgfs.db_tree("/", output_format="text")
+        self.assertEqual(t["file_count"], 2)
+        self.assertEqual(t["total_size"], 1536)
+        self.assertIn("vault/", t["tree"])
+
+        dry = tgfs.tg_organize("/vault", auto_tag=True, move_files=True, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["moves_count"], 2)
+        # Dry run must not move files
+        self.assertEqual(tgfs.db_stat("/vault/notes.pdf")["msg_id"], 301)
+
+        applied = tgfs.tg_organize("/vault", auto_tag=True, move_files=True, dry_run=False)
+        self.assertFalse(applied["dry_run"])
+        self.assertEqual(tgfs.db_stat("/Docs/notes.pdf")["msg_id"], 301)
+        self.assertEqual(tgfs.db_stat("/Code/app.py")["msg_id"], 302)
+
+    def test_inspect_csv_python_ast_and_docx(self) -> None:
+        import io
+        import zipfile
+        from unittest import mock
+
+        csv_bytes = b"name,score\nAlice,95\nBob,88\n"
+        py_bytes = b"def hello(x):\n    return x + 1\n\nclass Demo:\n    pass\n"
+        docx_buf = io.BytesIO()
+        with zipfile.ZipFile(docx_buf, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Physics</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Optics notes</w:t></w:r></w:p></w:body></w:document>',
+            )
+        docx_bytes = docx_buf.getvalue()
+
+        blobs = {
+            "/data/scores.csv": csv_bytes,
+            "/code/util.py": py_bytes,
+            "/docs/notes.docx": docx_bytes,
+        }
+        with tgfs.closing(tgfs.init_db()) as conn:
+            for idx, (rp, raw) in enumerate(blobs.items(), 401):
+                conn.execute(
+                    "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) "
+                    "VALUES (?, 'file', ?, ?, ?, ?, ?, 0, '2027-01-01T00:00:00Z')",
+                    (rp, idx, f"[{idx}]", f"[{len(raw)}]", len(raw), "c" * 64),
+                )
+            conn.commit()
+
+        class _FakeCache:
+            async def read_range(self, file_key: str, start: int, end: int, total_size: int) -> bytes:
+                return blobs[file_key][start : end + 1]
+
+        class _FakeRT:
+            cache = _FakeCache()
+            async def ensure_connected(self) -> None:
+                return None
+
+        async def _run() -> None:
+            with mock.patch.object(tgfs, "get_stream_runtime", return_value=_FakeRT()):
+                res_csv = await tgfs.tg_read("/data/scores.csv", format="auto")
+                self.assertEqual(res_csv["format"], "csv")
+                self.assertIn("| name | score |", res_csv["content"])
+
+                res_py = await tgfs.tg_inspect("/code/util.py", outline=True)
+                self.assertEqual([s["name"] for s in res_py["symbols"]], ["hello", "Demo"])
+
+                res_docx = await tgfs.tg_inspect("/docs/notes.docx")
+                self.assertEqual(res_docx["format"], "docx")
+                self.assertIn("# Physics", res_docx["content"])
+                self.assertIn("Optics notes", res_docx["content"])
+
+        asyncio.run(_run())
+
+    def test_api_tree_and_async_thumb_resolver(self) -> None:
+        import tgfs_stream
+        import urllib.request
+
+        tgfs.db_mkdir("/media")
+        with tgfs.closing(tgfs.init_db()) as conn:
+            conn.execute(
+                "INSERT INTO files (remote_path, kind, msg_id, msg_ids, part_sizes, size, sha256, encrypted, created_at) "
+                "VALUES (?, 'file', ?, ?, ?, ?, ?, 0, '2027-01-01T00:00:00Z')",
+                ("/media/pic.png", 501, "[501]", "[123]", 123, "d" * 64),
+            )
+            conn.commit()
+
+        async def async_thumb(rp: str) -> bytes | None:
+            return b"RIFFxxxxWEBP" if rp == "/media/pic.png" else None
+
+        async def _run() -> None:
+            cache = tgfs_stream.BoundedLRUBlockCache(lambda *_: b"", prefetch_ahead=0)
+            srv = tgfs_stream.StreamingHTTPServer(
+                cache,
+                tgfs.db_stat,
+                port=0,
+                thumb_resolver=async_thumb,
+                ls_resolver=tgfs.db_ls,
+            )
+            await srv.start()
+            try:
+                base = f"http://{srv.host}:{srv.port}"
+
+                def _checks() -> None:
+                    with urllib.request.urlopen(f"{base}/api/tree?token={srv.token}") as r:
+                        tree = json.loads(r.read())
+                    self.assertEqual(tree["file_count"], 1)
+                    self.assertEqual(tree["size"], 123)
+
+                    with urllib.request.urlopen(srv.thumb_url("/media/pic.png")) as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertIn("max-age=86400", r.headers.get("Cache-Control", ""))
+                        self.assertEqual(r.read(), b"RIFFxxxxWEBP")
+
+                await asyncio.to_thread(_checks)
+            finally:
+                await srv.stop()
+
+        asyncio.run(_run())
+
+
 if __name__ == "__main__":
     unittest.main()
