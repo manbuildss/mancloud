@@ -4,7 +4,7 @@
 
 > Turn a private Telegram channel into unlimited, encrypted cloud storage that appears directly inside Android's **Files** app, **VLC**, **WhatsApp/Chrome pickers**, and **WebDAV** clients — using **0 MB** of local phone storage for streamed media.
 
-- **Live Project Page:** https://supportaureliafx.github.io/teldrive/
+- **Live Project Page:** https://supportaureliafx.github.io/mancloud/
 - **Core Engine & MCP Server:** [`teledrive-mcp/`](teledrive-mcp/README.md)
 - **Android Native Storage APK:** [`ghostdrive-saf/`](ghostdrive-saf/README.md)
 
@@ -34,7 +34,7 @@
 
 ### 2. Clone & Install
 ```bash
-git clone https://github.com/supportaureliafx/teldrive.git mancloud
+git clone https://github.com/supportaureliafx/mancloud.git mancloud
 cd mancloud/teledrive-mcp
 pip install telethon cryptography pillow tgcrypto
 ```

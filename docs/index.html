@@ -1,189 +1,416 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ManCloud — Encrypted Telegram Cloud Drive & Android SAF Storage</title>
+  <title>ManCloud — Encrypted Telegram Cloud Drive &amp; Android SAF Storage</title>
   <style>
-    :root {
-      --bg: #0b0f17;
-      --card: #131a26;
-      --border: #232f45;
-      --text: #e6edf7;
-      --muted: #93a4bf;
+    :root[data-theme="dark"] {
+      --bg: #0a0a0c;
+      --bg-elev: #111115;
+      --bg-card: #141419;
+      --bg-code: #0d0d12;
+      --border: #24242c;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
       --accent: #38bdf8;
-      --accent2: #818cf8;
+      --accent-soft: rgba(56, 189, 248, 0.12);
       --green: #34d399;
     }
+    :root[data-theme="light"] {
+      --bg: #ffffff;
+      --bg-elev: #f9fafb;
+      --bg-card: #ffffff;
+      --bg-code: #f3f4f6;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #4b5563;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.1);
+      --green: #059669;
+    }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top right, #172542 0%, var(--bg) 55%);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
       color: var(--text);
-      line-height: 1.6;
+      line-height: 1.65;
+      font-size: 15px;
     }
-    .wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
-    header { text-align: center; padding: 36px 0 28px; }
-    .badge-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 16px; }
-    .badge {
-      font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
-      background: rgba(56, 189, 248, 0.12); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      padding: 1px 6px;
+      border-radius: 6px;
     }
-    h1 {
-      margin: 0 0 12px; font-size: clamp(2.2rem, 5vw, 3.2rem);
-      background: linear-gradient(135deg, var(--accent), var(--accent2));
-      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-    }
-    .subtitle { max-width: 680px; margin: 0 auto 24px; color: var(--muted); font-size: 1.05rem; }
-    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
-    .btn {
-      display: inline-block; padding: 11px 20px; border-radius: 10px; font-weight: 600;
-      text-decoration: none; font-size: 15px; transition: transform 0.15s ease;
-    }
-    .btn:hover { transform: translateY(-1px); }
-    .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #08101d; }
-    .btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
-    h2 { margin-top: 44px; font-size: 1.5rem; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-top: 18px; }
-    .card {
-      background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
-    }
-    .card h3 { margin: 0 0 8px; font-size: 1.05rem; color: var(--accent); }
-    .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
-    .step {
-      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
-      padding: 18px 20px; margin-top: 14px;
-    }
-    .step-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
-    .step-title { font-weight: 700; color: var(--green); }
-    .copy-btn {
-      background: #1e293b; color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer;
-    }
-    .copy-btn:hover { border-color: var(--accent); }
     pre {
-      margin: 0; padding: 12px; border-radius: 10px; background: #070b12;
-      border: 1px solid #1b2436; overflow-x: auto; font-size: 13px; color: #dbeafe;
+      margin: 0;
+      padding: 14px 16px;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--text);
     }
-    footer {
-      margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--border);
-      text-align: center; color: var(--muted); font-size: 13px;
+
+    /* Top Navbar */
+    .topbar {
+      position: sticky; top: 0; z-index: 40;
+      height: 56px;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 20px;
+      background: color-mix(in srgb, var(--bg) 85%, transparent);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
     }
-    a { color: var(--accent); }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; color: var(--text); }
+    .brand-dot {
+      width: 24px; height: 24px; border-radius: 7px;
+      background: linear-gradient(135deg, #38bdf8, #818cf8);
+      display: inline-flex; align-items: center; justify-content: center;
+      color: #08101d; font-weight: 800; font-size: 13px;
+    }
+    .top-actions { display: flex; align-items: center; gap: 10px; }
+    .search-box {
+      background: var(--bg-elev); border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 6px 10px; font-size: 13px; width: 190px;
+    }
+    .icon-btn {
+      background: var(--bg-elev); border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 6px 10px; font-size: 13px; cursor: pointer;
+    }
+    .menu-btn { display: none; }
+
+    /* 3-Column Fumadocs Layout */
+    .shell {
+      max-width: 1380px; margin: 0 auto;
+      display: grid;
+      grid-template-columns: 250px minmax(0, 1fr) 210px;
+      gap: 24px;
+      padding: 0 20px;
+    }
+    .sidebar {
+      position: sticky; top: 56px; height: calc(100vh - 56px);
+      overflow-y: auto; padding: 24px 12px 32px 0;
+      border-right: 1px solid var(--border);
+    }
+    .nav-group { margin-bottom: 20px; }
+    .nav-label {
+      font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+      color: var(--muted); padding: 0 10px 6px;
+    }
+    .nav-link {
+      display: block; padding: 6px 10px; border-radius: 7px;
+      color: var(--muted); font-size: 14px; text-decoration: none;
+    }
+    .nav-link:hover, .nav-link.active { background: var(--accent-soft); color: var(--accent); text-decoration: none; }
+
+    main { padding: 32px 12px 80px; max-width: 820px; }
+    h1 { margin: 0 0 10px; font-size: 2.1rem; letter-spacing: -0.02em; }
+    .lead { font-size: 1.05rem; color: var(--muted); margin: 0 0 24px; }
+    h2 {
+      margin: 44px 0 12px; font-size: 1.4rem; letter-spacing: -0.01em;
+      padding-bottom: 8px; border-bottom: 1px solid var(--border);
+      scroll-margin-top: 72px;
+    }
+    h3 { margin: 22px 0 8px; font-size: 1.08rem; scroll-margin-top: 72px; }
+
+    /* Bento Grid */
+    .bento { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 24px 0 32px; }
+    .bento-card {
+      display: block; padding: 16px 18px; border-radius: 12px;
+      background: var(--bg-card); border: 1px solid var(--border);
+      color: var(--text); text-decoration: none; transition: border-color 0.15s ease;
+    }
+    .bento-card:hover { border-color: var(--accent); text-decoration: none; }
+    .bento-title { font-weight: 650; font-size: 15px; margin-bottom: 4px; color: var(--text); }
+    .bento-desc { font-size: 13.5px; color: var(--muted); margin: 0; }
+
+    .code-wrap { position: relative; margin: 10px 0 18px; }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px;
+      background: var(--bg-elev); border: 1px solid var(--border); color: var(--muted);
+      border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--accent); border-color: var(--accent); }
+
+    table { width: 100%; border-collapse: collapse; margin: 14px 0 24px; font-size: 13.5px; }
+    th, td { border: 1px solid var(--border); padding: 9px 11px; text-align: left; }
+    th { background: var(--bg-elev); font-weight: 600; }
+
+    .callout {
+      padding: 12px 15px; border-radius: 10px; margin: 16px 0;
+      background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+      font-size: 14px;
+    }
+
+    /* Right TOC */
+    .toc {
+      position: sticky; top: 56px; height: calc(100vh - 56px);
+      padding: 28px 0 28px 12px;
+      font-size: 13px;
+    }
+    .toc-title { font-weight: 600; margin-bottom: 10px; color: var(--text); }
+    .toc a { display: block; padding: 4px 0; color: var(--muted); }
+    .toc a:hover { color: var(--accent); text-decoration: none; }
+
+    @media (max-width: 1060px) {
+      .shell { grid-template-columns: 220px minmax(0, 1fr); }
+      .toc { display: none; }
+    }
+    @media (max-width: 780px) {
+      .shell { grid-template-columns: 1fr; padding: 0 14px; }
+      .menu-btn { display: inline-block; }
+      .search-box { width: 125px; }
+      .sidebar {
+        display: none; position: fixed; top: 56px; left: 0; width: 260px;
+        background: var(--bg); z-index: 50; padding: 18px 16px; border-right: 1px solid var(--border);
+      }
+      .sidebar.open { display: block; }
+      .bento { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div class="badge-row">
-        <span class="badge">AES-256-GCM Encrypted</span>
-        <span class="badge">0 MB Phone Storage</span>
-        <span class="badge">Android SAF Native</span>
-        <span class="badge">WebDAV + HTTP 206</span>
-        <span class="badge">tgcrypto C-IGE</span>
-      </div>
-      <h1>ManCloud</h1>
-      <p class="subtitle">
-        Turn any private Telegram channel into your personal encrypted cloud drive — with live seekable video streaming,
-        native Android <strong>Files</strong> app integration, Share-to-Cloud, and FTS5 instant search.
-      </p>
-      <div class="cta-row">
-        <a class="btn btn-primary" href="#setup">Quick Setup Guide</a>
-        <a class="btn btn-secondary" href="https://github.com/supportaureliafx/teldrive" target="_blank" rel="noopener">View on GitHub</a>
-      </div>
-    </header>
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button class="icon-btn menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open')">Menu</button>
+      <a class="brand" href="#overview"><span class="brand-dot">M</span> ManCloud</a>
+    </div>
+    <div class="top-actions">
+      <input id="docSearch" class="search-box" type="search" placeholder="Search docs... (/)" oninput="filterNav(this.value)" />
+      <button class="icon-btn" onclick="toggleTheme()" id="themeBtn">Light</button>
+      <a class="icon-btn" href="https://github.com/supportaureliafx/mancloud" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </header>
 
-    <section>
-      <h2>What Makes ManCloud Fast &amp; Practical</h2>
-      <div class="grid">
-        <div class="card">
-          <h3>Native Android Files App</h3>
-          <p><code>ghostdrive-saf</code> registers <strong>GHOST Drive</strong> via Android SAF + AppFuse (<code>openProxyFileDescriptor</code>). Open, stream, rename, move, copy, and delete right inside Files, WhatsApp, and VLC.</p>
-        </div>
-        <div class="card">
-          <h3>Seekable 0-Storage Streaming</h3>
-          <p>Decrypts 4 MiB <code>TGFS2</code> chunks on-demand with a 64 MiB LRU RAM cache and 256 KiB persistent stream read-ahead. Scrub 4 GB movies without downloading them.</p>
-        </div>
-        <div class="card">
-          <h3>Instant Metadata Tree Ops</h3>
-          <p>Rename, Move, and Copy update SQLite (<code>WAL</code> + <code>FTS5</code>) in &lt;10 ms with zero re-upload and refcounted Telegram blobs.</p>
-        </div>
-        <div class="card">
-          <h3>Share-to-ManCloud &amp; WebDAV</h3>
-          <p>Share files straight from WhatsApp or Chrome into <code>/vault</code>, or mount <code>http://127.0.0.1:8091/dav/</code> in MiXplorer, Solid Explorer, or <code>rclone</code>.</p>
-        </div>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="nav-group">
+        <div class="nav-label">Getting Started</div>
+        <a class="nav-link active" href="#overview">Overview</a>
+        <a class="nav-link" href="#requirements">Requirements</a>
+        <a class="nav-link" href="#quickstart">Quick Start</a>
+        <a class="nav-link" href="#android-saf">Android Files App (SAF)</a>
       </div>
-    </section>
+      <div class="nav-group">
+        <div class="nav-label">Core Features</div>
+        <a class="nav-link" href="#streaming">Live Range Streaming</a>
+        <a class="nav-link" href="#webdav">WebDAV Mount</a>
+        <a class="nav-link" href="#tree-ops">Tree Ops &amp; FTS5</a>
+        <a class="nav-link" href="#tgcrypto">tgcrypto C-IGE</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">Reference</div>
+        <a class="nav-link" href="#cli-mcp">CLI &amp; MCP Tools</a>
+        <a class="nav-link" href="#security">Security &amp; .vault_key</a>
+      </div>
+    </aside>
 
-    <section id="setup">
-      <h2>Quick Setup (For Friends &amp; Self-Hosters)</h2>
-
-      <div class="step">
-        <div class="step-head">
-          <span class="step-title">1. Get Telegram API Keys</span>
-        </div>
-        <p style="margin:0;color:var(--muted);font-size:14px;">
-          Sign in at <a href="https://my.telegram.org" target="_blank" rel="noopener">my.telegram.org</a> &rarr; API Development Tools to get your <code>api_id</code> and <code>api_hash</code>, and create a private Telegram channel for your vault.
+    <main id="nd-page">
+      <section id="overview">
+        <h1>ManCloud</h1>
+        <p class="lead">
+          Zero-DB, AES-256-GCM encrypted cloud storage backed by your private Telegram channel — with live HTTP Range streaming,
+          WebDAV, and native Android <strong>Files</strong> app integration.
         </p>
-      </div>
+        <p>
+          ManCloud stores encrypted payloads in a private Telegram channel while keeping a fast local SQLite (<code>WAL + FTS5</code>)
+          index and <code>&lt;=15 KiB</code> WebP thumbnails on device. Stream 4 GB movies, share files from WhatsApp, and browse folders in Android's system Files app using <strong>0 MB</strong> of local storage.
+        </p>
 
-      <div class="step">
-        <div class="step-head">
-          <span class="step-title">2. Clone &amp; Install Dependencies</span>
-          <button class="copy-btn" onclick="copyCode('c2', this)">Copy</button>
+        <div class="bento">
+          <a class="bento-card" href="#quickstart">
+            <div class="bento-title">Quick Start</div>
+            <p class="bento-desc">Clone ManCloud, add your Telegram API keys, and start streaming in 3 minutes.</p>
+          </a>
+          <a class="bento-card" href="#android-saf">
+            <div class="bento-title">Android Files App (SAF)</div>
+            <p class="bento-desc">Build &amp; install <code>ghostdrive-saf.apk</code> for native Files, VLC, and Share-to-Cloud.</p>
+          </a>
+          <a class="bento-card" href="#streaming">
+            <div class="bento-title">Live Range Streaming</div>
+            <p class="bento-desc">4 MiB <code>TGFS2</code> chunks, 64 MiB LRU RAM cache, and 256 KiB persistent read-ahead.</p>
+          </a>
+          <a class="bento-card" href="#webdav">
+            <div class="bento-title">WebDAV Mount</div>
+            <p class="bento-desc">Mount <code>/dav/</code> in MiXplorer, Solid Explorer, CX File Explorer, or <code>rclone</code>.</p>
+          </a>
+          <a class="bento-card" href="#tree-ops">
+            <div class="bento-title">Tree Ops &amp; FTS5 Search</div>
+            <p class="bento-desc">Instant &lt;10 ms Rename, Move, Copy (refcounted), and full-text zip/tag search.</p>
+          </a>
+          <a class="bento-card" href="#cli-mcp">
+            <div class="bento-title">CLI &amp; MCP Reference</div>
+            <p class="bento-desc">All 15 MCP JSON-RPC tools and CLI commands for automation &amp; agents.</p>
+          </a>
         </div>
-        <pre id="c2">git clone https://github.com/supportaureliafx/teldrive.git mancloud
+      </section>
+
+      <section id="requirements">
+        <h2>Requirements</h2>
+        <ul>
+          <li><strong>Python 3.11+</strong> with <code>telethon</code>, <code>cryptography</code>, <code>pillow</code>, and <code>tgcrypto</code> (optional C-extension for 5x–20x speed).</li>
+          <li><strong>System tools:</strong> <code>zstd</code>, <code>tar</code>, and optional <code>ffmpeg</code> / <code>ffprobe</code> for video micro-thumbnails.</li>
+          <li><strong>Telegram API Keys:</strong> <code>api_id</code> and <code>api_hash</code> from <a href="https://my.telegram.org" target="_blank" rel="noopener">my.telegram.org</a>.</li>
+          <li><strong>Private Telegram Channel:</strong> Create a private channel (or Forum group if using Topic auto-routing).</li>
+        </ul>
+      </section>
+
+      <section id="quickstart">
+        <h2>Quick Start</h2>
+
+        <h3>1. Clone &amp; Install</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyPre(this)">Copy</button>
+          <pre>git clone https://github.com/supportaureliafx/mancloud.git
 cd mancloud/teledrive-mcp
 pip install telethon cryptography pillow tgcrypto</pre>
-      </div>
-
-      <div class="step">
-        <div class="step-head">
-          <span class="step-title">3. Configure <code>~/.gemini/teldrive-data/tgfs.json</code></span>
-          <button class="copy-btn" onclick="copyCode('c3', this)">Copy</button>
         </div>
-        <pre id="c3">{
+
+        <h3>2. Create <code>~/.gemini/teldrive-data/tgfs.json</code></h3>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyPre(this)">Copy</button>
+          <pre>{
   "api_id": 12345678,
   "api_hash": "your_telegram_api_hash",
   "channel": "your_private_channel_invite_or_username"
 }</pre>
-      </div>
-
-      <div class="step">
-        <div class="step-head">
-          <span class="step-title">4. Login &amp; Start Local Server</span>
-          <button class="copy-btn" onclick="copyCode('c4', this)">Copy</button>
         </div>
-        <pre id="c4">python tgfs.py login
+
+        <h3>3. Sign In &amp; Start Server</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyPre(this)">Copy</button>
+          <pre>python tgfs.py login
 python tgfs.py serve</pre>
-      </div>
-
-      <div class="step">
-        <div class="step-head">
-          <span class="step-title">5. Build &amp; Connect Android SAF App</span>
-          <button class="copy-btn" onclick="copyCode('c5', this)">Copy</button>
         </div>
-        <pre id="c5">cd ../ghostdrive-saf
-bash build.sh
-# Install build/ghostdrive-saf.apk, paste your serve token, and tap Open in Files!</pre>
-      </div>
-    </section>
+        <div class="callout">
+          <code>tgfs.py serve</code> binds to <code>127.0.0.1:8091</code> and prints your persistent <code>token</code> (saved at <code>$TGFS_DATA_DIR/.serve_token</code>) and <code>dav_url</code>.
+        </div>
+      </section>
 
-    <footer>
-      ManCloud &middot; Built on <a href="https://github.com/supportaureliafx/teldrive" target="_blank" rel="noopener">supportaureliafx/teldrive</a> &middot; Keep your <code>.vault_key</code> and <code>tgfs.json</code> private.
-    </footer>
+      <section id="android-saf">
+        <h2>Android Files App (<code>ghostdrive-saf</code>)</h2>
+        <p>
+          <code>ghostdrive-saf</code> implements Android's <code>DocumentsProvider</code> + AOSP <code>StorageManager.openProxyFileDescriptor</code> so ManCloud appears alongside Internal Storage in the system <strong>Files</strong> app, WhatsApp, Chrome, and VLC.
+        </p>
+        <div class="code-wrap">
+          <button class="copy-btn" onclick="copyPre(this)">Copy</button>
+          <pre>cd ../ghostdrive-saf
+bash build.sh
+# Install build/ghostdrive-saf.apk, open GHOST Drive, paste your token, and tap Save &amp; Test!</pre>
+        </div>
+        <ul>
+          <li><strong>Supported in Files app:</strong> Create Folder, Upload/Copy, Live Stream, Thumbnails, FTS5 Search, Rename, Move, Copy, Recursive Delete, Recent Files, and Vault Usage Meter.</li>
+          <li><strong>Share-to-ManCloud:</strong> Tap <strong>Share &rarr; GHOST Drive</strong> from WhatsApp, Gallery, or Chrome to upload directly to <code>/vault</code>.</li>
+        </ul>
+      </section>
+
+      <section id="streaming">
+        <h2>Live Range Streaming</h2>
+        <p>
+          Encrypted files use the <code>TGFS2</code> format (4 MiB AES-256-GCM chunks with <code>chunk_idx</code> AAD). Seeking in VLC or Android Files requests only the needed 4 MiB chunks via <code>HTTP/1.1 206 Partial Content</code>, backed by a 64 MiB LRU RAM cache, 256 KiB persistent <code>BufferedInputStream</code>, and seek cancellation.
+        </p>
+      </section>
+
+      <section id="webdav">
+        <h2>WebDAV Mount (<code>/dav/</code>)</h2>
+        <p>
+          Mount <code>http://127.0.0.1:8091/dav/</code> in MiXplorer, Solid Explorer, CX File Explorer, or <code>rclone</code> using your serve token as password (HTTP Basic Auth) or <code>?token=...</code>. Supports <code>OPTIONS</code>, <code>PROPFIND</code>, Range <code>GET/HEAD</code>, <code>MKCOL</code>, <code>PUT</code>, <code>MOVE</code>, <code>COPY</code>, and <code>DELETE</code>.
+        </p>
+      </section>
+
+      <section id="tree-ops">
+        <h2>Tree Ops &amp; FTS5 Search</h2>
+        <ul>
+          <li><strong>Instant Rename / Move / Copy:</strong> Updates SQLite in <code>&lt;10 ms</code> with 0 bytes re-uploaded.</li>
+          <li><strong>Refcounted Delete:</strong> Copies share Telegram message IDs; Telegram messages are only deleted when the last reference is removed.</li>
+          <li><strong>FTS5 Full-Text Search:</strong> Searches filenames, <code>tg_tag</code> labels, and inner <code>.zip</code> archive entries.</li>
+        </ul>
+      </section>
+
+      <section id="tgcrypto">
+        <h2>Native C Acceleration (<code>tgcrypto</code>)</h2>
+        <p>
+          When <code>tgcrypto</code> is installed (or compiled with <code>clang</code> on Android ARM64), ManCloud bridges <code>tgcrypto.ige256_encrypt</code> / <code>ige256_decrypt</code> directly into Telethon for native AES-IGE speed.
+        </p>
+      </section>
+
+      <section id="cli-mcp">
+        <h2>CLI &amp; MCP Tools Reference</h2>
+        <table>
+          <thead><tr><th>Command / Tool</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><code>login</code></td><td>One-time Telethon sign-in and private channel resolution.</td></tr>
+            <tr><td><code>serve [port]</code></td><td>Start HTTP Range, WebDAV (<code>/dav/</code>), and SAF API (<code>/api/*</code>) server.</td></tr>
+            <tr><td><code>offload &lt;path&gt;</code></td><td>Compress (<code>zstd</code>/<code>--zip</code>), AES-256-GCM encrypt, upload, and replace with <code>.tgstub</code>.</td></tr>
+            <tr><td><code>hydrate &lt;stub&gt;</code></td><td>Restore <code>.tgstub</code> back to disk with SHA-256 verification.</td></tr>
+            <tr><td><code>stream-url &lt;path&gt;</code></td><td>Get token-protected stream URL (add <code>--open</code> for Android player).</td></tr>
+            <tr><td><code>ls</code> / <code>search</code> / <code>tag</code> / <code>preview</code></td><td>Browse, FTS5 search, tag, or preview micro-thumbnails &amp; metadata.</td></tr>
+            <tr><td><code>sync-push</code> / <code>sync-pull</code></td><td>Back up or restore encrypted <code>tgfs.db</code> index via pinned Telegram message.</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="security">
+        <h2>Security &amp; <code>.vault_key</code></h2>
+        <p>
+          Keep <code>~/.gemini/config/.vault_key</code>, <code>tgfs.json</code>, <code>ghostdrive.session</code>, and <code>.serve_token</code> backed up offline and never commit them to git. Losing <code>.vault_key</code> makes encrypted archives permanently unrecoverable.
+        </p>
+      </section>
+    </main>
+
+    <aside class="toc">
+      <div class="toc-title">On this page</div>
+      <a href="#overview">Overview</a>
+      <a href="#requirements">Requirements</a>
+      <a href="#quickstart">Quick Start</a>
+      <a href="#android-saf">Android Files App</a>
+      <a href="#streaming">Live Streaming</a>
+      <a href="#webdav">WebDAV Mount</a>
+      <a href="#tree-ops">Tree Ops &amp; FTS5</a>
+      <a href="#tgcrypto">tgcrypto C-IGE</a>
+      <a href="#cli-mcp">CLI &amp; MCP Tools</a>
+      <a href="#security">Security</a>
+    </aside>
   </div>
 
   <script>
-    function copyCode(id, btn) {
-      const text = document.getElementById(id).innerText;
+    function toggleTheme() {
+      const root = document.documentElement;
+      const next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      document.getElementById("themeBtn").innerText = next === "dark" ? "Light" : "Dark";
+    }
+    function copyPre(btn) {
+      const text = btn.nextElementSibling.innerText;
       navigator.clipboard.writeText(text).then(() => {
         const orig = btn.innerText;
         btn.innerText = "Copied!";
-        setTimeout(() => { btn.innerText = orig; }, 1500);
+        setTimeout(() => { btn.innerText = orig; }, 1400);
       });
     }
+    function filterNav(q) {
+      const term = q.trim().toLowerCase();
+      document.querySelectorAll(".nav-link").forEach(a => {
+        a.style.display = (!term || a.textContent.toLowerCase().includes(term)) ? "block" : "none";
+      });
+    }
+    document.addEventListener("keydown", e => {
+      if (e.key === "/" && document.activeElement.tagName !== "INPUT") {
+        e.preventDefault();
+        document.getElementById("docSearch").focus();
+      }
+    });
   </script>
 </body>
 </html>
