@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ManCloud — Encrypted Telegram Cloud Drive & Android SAF Storage</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #131a26;
+      --border: #232f45;
+      --text: #e6edf7;
+      --muted: #93a4bf;
+      --accent: #38bdf8;
+      --accent2: #818cf8;
+      --green: #34d399;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #172542 0%, var(--bg) 55%);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
+    header { text-align: center; padding: 36px 0 28px; }
+    .badge-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-bottom: 16px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+    h1 {
+      margin: 0 0 12px; font-size: clamp(2.2rem, 5vw, 3.2rem);
+      background: linear-gradient(135deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .subtitle { max-width: 680px; margin: 0 auto 24px; color: var(--muted); font-size: 1.05rem; }
+    .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; }
+    .btn {
+      display: inline-block; padding: 11px 20px; border-radius: 10px; font-weight: 600;
+      text-decoration: none; font-size: 15px; transition: transform 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #08101d; }
+    .btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+    h2 { margin-top: 44px; font-size: 1.5rem; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-top: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 1.05rem; color: var(--accent); }
+    .card p { margin: 0; color: var(--muted); font-size: 0.94rem; }
+    .step {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px 20px; margin-top: 14px;
+    }
+    .step-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .step-title { font-weight: 700; color: var(--green); }
+    .copy-btn {
+      background: #1e293b; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    pre {
+      margin: 0; padding: 12px; border-radius: 10px; background: #070b12;
+      border: 1px solid #1b2436; overflow-x: auto; font-size: 13px; color: #dbeafe;
+    }
+    footer {
+      margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--border);
+      text-align: center; color: var(--muted); font-size: 13px;
+    }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="badge-row">
+        <span class="badge">AES-256-GCM Encrypted</span>
+        <span class="badge">0 MB Phone Storage</span>
+        <span class="badge">Android SAF Native</span>
+        <span class="badge">WebDAV + HTTP 206</span>
+        <span class="badge">tgcrypto C-IGE</span>
+      </div>
+      <h1>ManCloud</h1>
+      <p class="subtitle">
+        Turn any private Telegram channel into your personal encrypted cloud drive — with live seekable video streaming,
+        native Android <strong>Files</strong> app integration, Share-to-Cloud, and FTS5 instant search.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#setup">Quick Setup Guide</a>
+        <a class="btn btn-secondary" href="https://github.com/supportaureliafx/teldrive" target="_blank" rel="noopener">View on GitHub</a>
+      </div>
+    </header>
+
+    <section>
+      <h2>What Makes ManCloud Fast &amp; Practical</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Native Android Files App</h3>
+          <p><code>ghostdrive-saf</code> registers <strong>GHOST Drive</strong> via Android SAF + AppFuse (<code>openProxyFileDescriptor</code>). Open, stream, rename, move, copy, and delete right inside Files, WhatsApp, and VLC.</p>
+        </div>
+        <div class="card">
+          <h3>Seekable 0-Storage Streaming</h3>
+          <p>Decrypts 4 MiB <code>TGFS2</code> chunks on-demand with a 64 MiB LRU RAM cache and 256 KiB persistent stream read-ahead. Scrub 4 GB movies without downloading them.</p>
+        </div>
+        <div class="card">
+          <h3>Instant Metadata Tree Ops</h3>
+          <p>Rename, Move, and Copy update SQLite (<code>WAL</code> + <code>FTS5</code>) in &lt;10 ms with zero re-upload and refcounted Telegram blobs.</p>
+        </div>
+        <div class="card">
+          <h3>Share-to-ManCloud &amp; WebDAV</h3>
+          <p>Share files straight from WhatsApp or Chrome into <code>/vault</code>, or mount <code>http://127.0.0.1:8091/dav/</code> in MiXplorer, Solid Explorer, or <code>rclone</code>.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="setup">
+      <h2>Quick Setup (For Friends &amp; Self-Hosters)</h2>
+
+      <div class="step">
+        <div class="step-head">
+          <span class="step-title">1. Get Telegram API Keys</span>
+        </div>
+        <p style="margin:0;color:var(--muted);font-size:14px;">
+          Sign in at <a href="https://my.telegram.org" target="_blank" rel="noopener">my.telegram.org</a> &rarr; API Development Tools to get your <code>api_id</code> and <code>api_hash</code>, and create a private Telegram channel for your vault.
+        </p>
+      </div>
+
+      <div class="step">
+        <div class="step-head">
+          <span class="step-title">2. Clone &amp; Install Dependencies</span>
+          <button class="copy-btn" onclick="copyCode('c2', this)">Copy</button>
+        </div>
+        <pre id="c2">git clone https://github.com/supportaureliafx/teldrive.git mancloud
+cd mancloud/teledrive-mcp
+pip install telethon cryptography pillow tgcrypto</pre>
+      </div>
+
+      <div class="step">
+        <div class="step-head">
+          <span class="step-title">3. Configure <code>~/.gemini/teldrive-data/tgfs.json</code></span>
+          <button class="copy-btn" onclick="copyCode('c3', this)">Copy</button>
+        </div>
+        <pre id="c3">{
+  "api_id": 12345678,
+  "api_hash": "your_telegram_api_hash",
+  "channel": "your_private_channel_invite_or_username"
+}</pre>
+      </div>
+
+      <div class="step">
+        <div class="step-head">
+          <span class="step-title">4. Login &amp; Start Local Server</span>
+          <button class="copy-btn" onclick="copyCode('c4', this)">Copy</button>
+        </div>
+        <pre id="c4">python tgfs.py login
+python tgfs.py serve</pre>
+      </div>
+
+      <div class="step">
+        <div class="step-head">
+          <span class="step-title">5. Build &amp; Connect Android SAF App</span>
+          <button class="copy-btn" onclick="copyCode('c5', this)">Copy</button>
+        </div>
+        <pre id="c5">cd ../ghostdrive-saf
+bash build.sh
+# Install build/ghostdrive-saf.apk, paste your serve token, and tap Open in Files!</pre>
+      </div>
+    </section>
+
+    <footer>
+      ManCloud &middot; Built on <a href="https://github.com/supportaureliafx/teldrive" target="_blank" rel="noopener">supportaureliafx/teldrive</a> &middot; Keep your <code>.vault_key</code> and <code>tgfs.json</code> private.
+    </footer>
+  </div>
+
+  <script>
+    function copyCode(id, btn) {
+      const text = document.getElementById(id).innerText;
+      navigator.clipboard.writeText(text).then(() => {
+        const orig = btn.innerText;
+        btn.innerText = "Copied!";
+        setTimeout(() => { btn.innerText = orig; }, 1500);
+      });
+    }
+  </script>
+</body>
+</html>
